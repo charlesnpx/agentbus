@@ -260,6 +260,11 @@ func TestInstallerRejectsMalformedFlags(t *testing.T) {
 			args:           []string{"--plan", "--target", "codex", "--json"},
 			stderrContains: "no skills in v1",
 		},
+		{
+			name:           "agy target unavailable",
+			args:           []string{"--plan", "--target", "agy", "--json"},
+			stderrContains: "no skills in v1",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

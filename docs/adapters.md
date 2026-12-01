@@ -19,13 +19,16 @@ and serialize their session directories.
 | Codex | app-server with approval policy `never`, thread sandbox `danger-full-access`, and turn policy `dangerFullAccess` for both intents. |
 | Claude | stream-json with `--dangerously-skip-permissions` for both intents; resume uses the observed session ID. |
 | Cursor | ACP agent mode for both intents; an offered `allow_once` permission is selected while the turn is active. |
+| Agy | ACP stdio server with `--dangerously-skip-permissions` for both intents; model and effort are applied via `session/set_config_option` (`model` and `thought_level`) after `session/new` and `session/resume`. |
 
 Model and effort are passed without alias rewriting. The provider decides
 availability. Cursor requires the exact provider-advertised ACP `modelId` and
-has no supported effort control. Agentbus does not infer reported values from a
+has no supported effort control. Agy passes `model` and `thought_level` values
+directly to `session/set_config_option` and reports only provider-confirmed
+`configOptions` values. Agentbus does not infer reported values from a
 request or from an empty selection acknowledgement. Provider preflight remains
-in place; the declared minimum versions are Codex 0.143.0, Claude 2.1.205, and
-Cursor 2026.08.04. Qualification requires actual provider binaries.
+in place; the declared minimum versions are Codex 0.143.0, Claude 2.1.205,
+Cursor 2026.08.04, and Agy 1.5.21. Qualification requires actual provider binaries.
 
 ## Codex app-server event mapping
 
@@ -67,6 +70,27 @@ when Cursor finishes a prompt without a terminal tool-call frame.
 | `session/update` `tool_call` or `tool_call_update` with the same `toolCallId` and status `completed` | `ToolUse` | fields from the lifecycle are correlated by id and produce exactly one item |
 | a correlated tool-call frame whose `content` includes a `diff` block | `ToolUse` with `ObservedWorkspaceWriteItem` | the emitted event has no text; the persistence boundary retains no provider-supplied name, path, contents, or metadata |
 | turn end, whether or not it ended successfully, after a correlated call has no recognized terminal frame | `ToolUse` | the pending call is flushed once before the prompt outcome is handled, preventing an unterminated lifecycle from being lost |
+| `session/prompt` response with `stopReason: "end_turn"` | `ResultMessage` | result text is the concatenated assistant chunks |
+
+## Antigravity (agy) ACP event mapping
+
+For `agy-acp-v1`, Antigravity CLI (`agy acp --dangerously-skip-permissions`)
+emits ACP `session/update` notifications while a `session/prompt` request is
+active. Fresh turns open with `session/new` and continuations prefer
+`session/resume` (falling back to `session/load` only if `resume` is not
+advertised). Model and effort are re-applied via `session/set_config_option`
+after both `session/new` and `session/resume`.
+
+| Agy ACP frame | agentbus event | Basis |
+| --- | --- | --- |
+| `session/new`, `session/resume`, `session/set_config_option`, or `config_option_update` `configOptions` | `ModelReported` | provider-reported `model` and `thought_level` values, emitted only when non-empty and changed |
+| `session/update` `agent_message_chunk` | `AgentText` | incremental assistant text |
+| `session/update` `agent_thought_chunk` | `Reasoning` and rate-limited `Progress` | incremental reasoning text and liveness heartbeat |
+| `session/update` `usage_update` | rate-limited `Progress` | liveness heartbeat |
+| `session/update` `tool_call` or `tool_call_update` with a nonterminal status (`in_progress`, `pending`, etc.) | `Progress` | advances the liveness clock without adding a duplicate tool item |
+| `session/update` `tool_call` or `tool_call_update` with the same `toolCallId` and status `completed` or `failed` | `ToolUse` | correlated by id and recorded once |
+| a correlated tool-call frame with a `diff` block in `content`, `kind: "edit"`, or a workspace-write tool name | `ToolUse` with `ObservedWorkspaceWriteItem` | emitted with empty text and bounded metadata so paths and file contents are not persisted |
+| turn end with pending tool calls | `ToolUse` | flushed once before handling the prompt outcome |
 | `session/prompt` response with `stopReason: "end_turn"` | `ResultMessage` | result text is the concatenated assistant chunks |
 
 ## Implementing an adapter

@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": "agentbus-2",
+  "error": {
+    "code": -32000,
+    "message": "Authentication required"
+  }
+}
