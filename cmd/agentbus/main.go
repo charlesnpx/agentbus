@@ -21,6 +21,7 @@ import (
 
 	agentclient "github.com/charlesnpx/agentbus/client"
 	"github.com/charlesnpx/agentbus/engine"
+	"github.com/charlesnpx/agentbus/engine/adapter/agycli"
 	"github.com/charlesnpx/agentbus/engine/adapter/claudecli"
 	"github.com/charlesnpx/agentbus/engine/adapter/codexcli"
 	"github.com/charlesnpx/agentbus/engine/adapter/cursorcli"
@@ -97,6 +98,7 @@ func defaultBackends() []engine.Backend {
 		codexcli.New(codexcli.Options{Binary: resolvedDefaultBackendBinary("codex")}),
 		claudecli.New(claudecli.Options{Binary: resolvedDefaultBackendBinary("claude")}),
 		cursorcli.New(cursorcli.Options{Binary: resolvedCursorBinary()}),
+		agycli.New(agycli.Options{Binary: resolvedDefaultBackendBinary("agy")}),
 	}
 }
 
@@ -328,7 +330,7 @@ func (a *app) runServe(ctx context.Context, args []string, errOut io.Writer) int
 
 func configuredBackendDefaults() (map[string]agentbusserve.BackendDefaults, error) {
 	defaults := make(map[string]agentbusserve.BackendDefaults)
-	for _, backend := range []string{"codex", "claude", "cursor"} {
+	for _, backend := range []string{"codex", "claude", "cursor", "agy"} {
 		prefix := "AGENTBUS_" + strings.ToUpper(backend) + "_DEFAULT_"
 		for _, field := range []string{"MODEL", "EFFORT"} {
 			if value, set := os.LookupEnv(prefix + field); set && value == "" {

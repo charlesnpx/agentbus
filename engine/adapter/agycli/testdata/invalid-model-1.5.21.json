@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": "agentbus-3",
+  "error": {
+    "code": -32602,
+    "message": "Unknown model ID: does-not-exist-model"
+  }
+}

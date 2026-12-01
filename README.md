@@ -167,7 +167,8 @@ catalogues. Use `--json` for the protocol response shape.
 The daemon accepts intentional per-backend defaults through
 `AGENTBUS_CODEX_DEFAULT_MODEL`, `AGENTBUS_CODEX_DEFAULT_EFFORT`,
 `AGENTBUS_CLAUDE_DEFAULT_MODEL`, `AGENTBUS_CLAUDE_DEFAULT_EFFORT`,
-`AGENTBUS_CURSOR_DEFAULT_MODEL`, and `AGENTBUS_CURSOR_DEFAULT_EFFORT`. An
+`AGENTBUS_CURSOR_DEFAULT_MODEL`, `AGENTBUS_CURSOR_DEFAULT_EFFORT`,
+`AGENTBUS_AGY_DEFAULT_MODEL`, and `AGENTBUS_AGY_DEFAULT_EFFORT`. An
 explicit TaskSpec model or effort takes precedence. `modelRequested` and
 `effortRequested` in job.get record only values submitted in the TaskSpec, so
 they are omitted when the daemon supplied a default. `modelReported` and

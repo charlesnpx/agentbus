@@ -101,7 +101,7 @@ fi
 
 case "$TARGET" in
   tools|all) ;;
-  claude|codex) die "--target $TARGET has no skills in v1; use --target tools" ;;
+  claude|codex|agy) die "--target $TARGET has no skills in v1; use --target tools" ;;
   *) die "--target must be tools or all" ;;
 esac
 

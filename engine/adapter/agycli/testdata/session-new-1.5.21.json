@@ -1,0 +1,62 @@
+{
+  "jsonrpc": "2.0",
+  "id": "agentbus-2",
+  "result": {
+    "sessionId": "00000000-0000-4000-8000-000000000001",
+    "models": {
+      "currentModelId": "gemini-4-neon-high",
+      "availableModels": [
+        { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+        { "modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)" }
+      ]
+    },
+    "modes": {
+      "currentModeId": "default",
+      "availableModes": [
+        { "id": "default", "name": "Default" },
+        { "id": "accept-edits", "name": "Accept edits" },
+        { "id": "auto", "name": "Auto" },
+        { "id": "plan", "name": "Plan" }
+      ]
+    },
+    "configOptions": [
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "gemini-4-neon",
+        "options": [
+          { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+          { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" }
+        ]
+      },
+      {
+        "id": "thought_level",
+        "name": "Thinking Level",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          { "value": "low", "name": "Low" },
+          { "value": "medium", "name": "Medium" },
+          { "value": "high", "name": "High" },
+          { "value": "xhigh", "name": "Extra" }
+        ]
+      },
+      {
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "default",
+        "options": [
+          { "value": "default", "name": "Default" },
+          { "value": "accept-edits", "name": "Accept edits" },
+          { "value": "auto", "name": "Auto" },
+          { "value": "plan", "name": "Plan" }
+        ]
+      }
+    ]
+  }
+}
