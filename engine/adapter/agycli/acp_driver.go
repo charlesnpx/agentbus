@@ -20,14 +20,12 @@ import (
 
 const (
 	acpControlTimeout        = 30 * time.Second
-	acpCloseTimeout          = 5 * time.Second
 	progressEmissionInterval = time.Second
 )
 
 type acpDriver struct {
 	binary         string
 	controlTimeout time.Duration
-	closeTimeout   time.Duration
 	nextID         atomic.Uint64
 
 	mu     sync.Mutex
@@ -159,7 +157,7 @@ func (t *activeACPTurn) prompt(ctx context.Context, rpc *acpRPC, text string, ob
 
 	// session/prompt runs for the full turn duration and must not be capped by
 	// the short control RPC timeout.
-	result, err := rpc.awaitPromptResponse(ctx, "session/prompt", requestID, observer)
+	result, err := rpc.awaitResponse(ctx, "session/prompt", requestID, observer)
 	if err != nil {
 		t.mu.Lock()
 		t.promptActive = false
@@ -239,7 +237,6 @@ func newACPDriver(binary string) *acpDriver {
 	return &acpDriver{
 		binary:         binary,
 		controlTimeout: acpControlTimeout,
-		closeTimeout:   acpCloseTimeout,
 		active:         make(map[*duplex.Conn]*activeACPTurn),
 	}
 }
@@ -330,9 +327,6 @@ func (d *acpDriver) RunTurn(ctx context.Context, conn *duplex.Conn, resumeID str
 		switch stopReason {
 		case "end_turn":
 			observer.emitEvent(engine.Event{Type: engine.EventResultMessage, Text: observer.resultText()})
-			if capabilities.closeSession {
-				rpc.closeSession(ctx, info.sessionID)
-			}
 			return info.sessionID, nil
 		case "cancelled":
 			continuation, jobCancelled, err := active.continueAfterCancelledPrompt(ctx)
@@ -418,16 +412,11 @@ func (d *acpDriver) newRPC(conn *duplex.Conn, emit duplex.EmitFunc) *acpRPC {
 	if controlTimeout <= 0 {
 		controlTimeout = acpControlTimeout
 	}
-	closeTimeout := d.closeTimeout
-	if closeTimeout <= 0 {
-		closeTimeout = acpCloseTimeout
-	}
 	return &acpRPC{
 		driver:         d,
 		conn:           conn,
 		emit:           emit,
 		controlTimeout: controlTimeout,
-		closeTimeout:   closeTimeout,
 	}
 }
 
@@ -463,13 +452,11 @@ type acpRPC struct {
 	conn           *duplex.Conn
 	emit           duplex.EmitFunc
 	controlTimeout time.Duration
-	closeTimeout   time.Duration
 }
 
 type acpAgentCapabilities struct {
 	loadSession   bool
 	resumeSession bool
-	closeSession  bool
 }
 
 func (c *acpRPC) initialize(ctx context.Context) (acpAgentCapabilities, error) {
@@ -499,7 +486,6 @@ func (c *acpRPC) initialize(ctx context.Context) (acpAgentCapabilities, error) {
 	return acpAgentCapabilities{
 		loadSession:   boolValue(capabilities["loadSession"]) || boolValue(capabilities["load_session"]),
 		resumeSession: hasKey(sessionCaps, "resume"),
-		closeSession:  hasKey(sessionCaps, "close"),
 	}, nil
 }
 
@@ -540,19 +526,6 @@ func (c *acpRPC) setConfigOption(ctx context.Context, sessionID, configID, value
 	return selectionFromConfigOptions(object["configOptions"]), nil
 }
 
-func (c *acpRPC) closeSession(ctx context.Context, sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	closeCtx, cancel := context.WithTimeout(ctx, c.closeTimeout)
-	defer cancel()
-	id, err := c.writeRequest("session/close", map[string]any{"sessionId": sessionID})
-	if err != nil {
-		return
-	}
-	_, _ = c.awaitResponse(closeCtx, "session/close", id, nil)
-}
-
 func (c *acpRPC) controlRequest(ctx context.Context, method string, params any) (any, error) {
 	id, err := c.writeRequest(method, params)
 	if err != nil {
@@ -561,14 +534,13 @@ func (c *acpRPC) controlRequest(ctx context.Context, method string, params any) 
 	requestCtx, cancel := context.WithTimeout(ctx, c.controlTimeout)
 	defer cancel()
 	result, err := c.awaitResponse(requestCtx, method, id, nil)
-	if err != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
-		return nil, fmt.Errorf("%s response: %w", method, ctx.Err())
+	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%s response: %w", method, ctx.Err())
+		}
+		return nil, fmt.Errorf("agy ACP %s was not acknowledged within %s", method, c.controlTimeout)
 	}
 	return result, err
-}
-
-func (c *acpRPC) awaitPromptResponse(ctx context.Context, method, id string, observer *acpTurnObserver) (any, error) {
-	return c.awaitResponse(ctx, method, id, observer)
 }
 
 func (c *acpRPC) writeRequest(method string, params any) (string, error) {
@@ -663,25 +635,24 @@ func (c *acpRPC) handlePermissionRequest(id any, params map[string]any) error {
 		})
 	}
 
-	for _, wantKind := range []string{"allow_once", "allow_always"} {
-		for _, raw := range anySlice(params["options"]) {
-			option, ok := raw.(map[string]any)
-			if !ok || firstString(option, "kind") != wantKind {
-				continue
-			}
-			optionID, ok := option["optionId"]
-			if !ok || strings.TrimSpace(stringValue(optionID)) == "" {
-				continue
-			}
-			return c.writeResult(id, map[string]any{
-				"outcome": map[string]any{
-					"outcome":  "selected",
-					"optionId": optionID,
-				},
-			})
+	wantKind := "allow_once"
+	for _, raw := range anySlice(params["options"]) {
+		option, ok := raw.(map[string]any)
+		if !ok || firstString(option, "kind") != wantKind {
+			continue
 		}
+		optionID, ok := option["optionId"]
+		if !ok || strings.TrimSpace(stringValue(optionID)) == "" {
+			continue
+		}
+		return c.writeResult(id, map[string]any{
+			"outcome": map[string]any{
+				"outcome":  "selected",
+				"optionId": optionID,
+			},
+		})
 	}
-	return c.permissionTerminalError(id, "agy permission request lacks offered allow_once or allow_always option")
+	return c.permissionTerminalError(id, fmt.Sprintf("agy permission request lacks offered %s option", wantKind))
 }
 
 func (c *acpRPC) permissionTerminalError(id any, message string) error {
@@ -892,8 +863,17 @@ func (c *acpToolCall) absorb(update map[string]any) {
 	if status := firstString(update, "status"); status != "" {
 		c.status = status
 	}
-	if hasACPDiffContent(update["content"]) || c.kind == "edit" || isAgyWorkspaceWriteTool(c.name) {
+	if hasACPDiffContent(update["content"]) || isAgyWorkspaceWriteKind(c.kind) || isAgyWorkspaceWriteTool(c.name) {
 		c.workspaceWriteObserved = true
+	}
+}
+
+func isAgyWorkspaceWriteKind(kind string) bool {
+	switch kind {
+	case "edit", "delete", "move":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -908,7 +888,7 @@ func isAgyWorkspaceWriteTool(name string) bool {
 
 func (o *acpTurnObserver) emitToolCall(toolCall *acpToolCall) {
 	name := toolCall.name
-	if name == "" {
+	if name == "" && !toolCall.workspaceWriteObserved {
 		name = toolCall.title
 	}
 	if name == "" {
@@ -1042,15 +1022,12 @@ func responseResult(object map[string]any) (any, error) {
 	return result, nil
 }
 
-func classifyAgyProviderFailure(code, message string) string {
+func classifyAgyProviderFailure(_, message string) string {
 	lower := strings.ToLower(strings.TrimSpace(message))
-	if code == "-32000" && strings.Contains(lower, "authentication required") {
-		return "authentication"
-	}
 	if strings.Contains(lower, "authentication required") {
 		return "authentication"
 	}
-	if strings.Contains(lower, "unknown model id") || strings.Contains(lower, "not recognized as a known model") {
+	if strings.Contains(lower, "unknown model id") {
 		return "model_unavailable"
 	}
 	return ""

@@ -89,7 +89,7 @@ after both `session/new` and `session/resume`.
 | `session/update` `usage_update` | rate-limited `Progress` | liveness heartbeat |
 | `session/update` `tool_call` or `tool_call_update` with a nonterminal status (`in_progress`, `pending`, etc.) | `Progress` | advances the liveness clock without adding a duplicate tool item |
 | `session/update` `tool_call` or `tool_call_update` with the same `toolCallId` and status `completed` or `failed` | `ToolUse` | correlated by id and recorded once |
-| a correlated tool-call frame with a `diff` block in `content`, `kind: "edit"`, or a workspace-write tool name | `ToolUse` with `ObservedWorkspaceWriteItem` | emitted with empty text and bounded metadata so paths and file contents are not persisted |
+| a correlated tool-call frame with a `diff` block in `content`, `kind` of `edit`/`delete`/`move`, or a workspace-write tool name | `ToolUse` with `ObservedWorkspaceWriteItem` | emitted with empty text and bounded metadata so paths and file contents are not persisted |
 | turn end with pending tool calls | `ToolUse` | flushed once before handling the prompt outcome |
 | `session/prompt` response with `stopReason: "end_turn"` | `ResultMessage` | result text is the concatenated assistant chunks |
 

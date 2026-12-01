@@ -21,11 +21,11 @@ import (
 	"github.com/charlesnpx/agentbus/engine/command"
 )
 
-func TestACPFreshTurnSelectionEventsAndClose(t *testing.T) {
+func TestACPFreshTurnSelectionAndEvents(t *testing.T) {
 	cwd := t.TempDir()
 	runner := newFakeACPRunner(t, func(t *testing.T, proc *fakeACPProcess, _ command.ExecSpec) {
 		peer := newACPPeer(t, proc)
-		peer.handshake(acpCaps{load: true, resume: true, close: true})
+		peer.handshake(acpCaps{load: true, resume: true})
 
 		newSession := peer.expectRequest("session/new")
 		if got := nestedString(newSession, "params", "cwd"); !filepath.IsAbs(got) || got != cwd {
@@ -89,6 +89,14 @@ func TestACPFreshTurnSelectionEventsAndClose(t *testing.T) {
 		})
 		peer.notify("session/update", map[string]any{
 			"sessionId":     "session-1",
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-delete",
+			"kind":          "delete",
+			"title":         "Delete ../secret-delete.txt",
+			"status":        "completed",
+		})
+		peer.notify("session/update", map[string]any{
+			"sessionId":     "session-1",
 			"sessionUpdate": "tool_call",
 			"toolCallId":    "call-cmd",
 			"name":          "run_command",
@@ -114,12 +122,7 @@ func TestACPFreshTurnSelectionEventsAndClose(t *testing.T) {
 			"content":       map[string]any{"type": "text", "text": "world"},
 		})
 		peer.respond(prompt, map[string]any{"stopReason": "end_turn"})
-
-		closeReq := peer.expectRequest("session/close")
-		if got := nestedString(closeReq, "params", "sessionId"); got != "session-1" {
-			t.Fatalf("close sessionId = %q", got)
-		}
-		peer.respond(closeReq, map[string]any{})
+		peer.expectStdinClose()
 	})
 
 	session := startFakeAgySession(t, engine.SessionOpts{CWD: cwd, Model: "gemini-4-carbon", Effort: "low"})
@@ -148,8 +151,8 @@ func TestACPFreshTurnSelectionEventsAndClose(t *testing.T) {
 		t.Fatalf("result events = %#v", results)
 	}
 	tools := eventsOfType(got, engine.EventToolUse)
-	if len(tools) != 2 {
-		t.Fatalf("tool events = %#v, want 2", tools)
+	if len(tools) != 3 {
+		t.Fatalf("tool events = %#v, want 3", tools)
 	}
 	if !tools[0].ObservedWorkspaceWriteItem || tools[0].Text != "" || tools[0].Name != "edit_file" {
 		t.Fatalf("write tool = %#v, want text-free ObservedWorkspaceWriteItem", tools[0])
@@ -158,8 +161,11 @@ func TestACPFreshTurnSelectionEventsAndClose(t *testing.T) {
 	if err != nil || strings.Contains(string(rawMeta), "secret") || strings.Contains(string(rawMeta), "rawInput") {
 		t.Fatalf("write tool metadata leaked private fields: %s (%v)", rawMeta, err)
 	}
-	if tools[1].ObservedWorkspaceWriteItem || tools[1].Name != "run_command" || tools[1].Text != "run_command (failed)" {
-		t.Fatalf("command tool = %#v", tools[1])
+	if !tools[1].ObservedWorkspaceWriteItem || tools[1].Text != "" || tools[1].Name != "delete" || strings.Contains(tools[1].Name, "secret") {
+		t.Fatalf("title-only delete tool = %#v, want sanitized ObservedWorkspaceWriteItem", tools[1])
+	}
+	if tools[2].ObservedWorkspaceWriteItem || tools[2].Name != "run_command" || tools[2].Text != "run_command (failed)" {
+		t.Fatalf("command tool = %#v", tools[2])
 	}
 	if progress := eventsOfType(got, engine.EventProgress); len(progress) < 2 {
 		t.Fatalf("progress events = %#v, want thinking + tool lifecycle progress", progress)
@@ -334,6 +340,9 @@ func TestACPPromptOutlivesControlTimeout(t *testing.T) {
 	if len(terminals) != 1 || !strings.Contains(terminals[0].Text, "initialize") {
 		t.Fatalf("slow initialize terminal events = %#v, want initialize timeout", terminals)
 	}
+	if errors.Is(terminals[0].Err, context.DeadlineExceeded) {
+		t.Fatalf("slow initialize wrapped context.DeadlineExceeded: %v", terminals[0].Err)
+	}
 	runner.assertRetired(t)
 }
 
@@ -429,7 +438,7 @@ func TestACPSteerInterruptContinueDiscardsPartialText(t *testing.T) {
 	promptStarted := make(chan struct{})
 	runner := newFakeACPRunner(t, func(t *testing.T, proc *fakeACPProcess, _ command.ExecSpec) {
 		peer := newACPPeer(t, proc)
-		peer.handshake(acpCaps{load: true, resume: true, close: true})
+		peer.handshake(acpCaps{load: true, resume: true})
 		peer.respond(peer.expectRequest("session/new"), agySessionResult("session-steer", "gemini-4-carbon", "low"))
 
 		firstPrompt := peer.expectRequest("session/prompt")
@@ -456,7 +465,7 @@ func TestACPSteerInterruptContinueDiscardsPartialText(t *testing.T) {
 			"content":       map[string]any{"type": "text", "text": "CODEWORD"},
 		})
 		peer.respond(secondPrompt, map[string]any{"stopReason": "end_turn"})
-		peer.respond(peer.expectRequest("session/close"), map[string]any{})
+		peer.expectStdinClose()
 	})
 
 	session := startFakeAgySession(t, engine.SessionOpts{CWD: t.TempDir()})
@@ -607,6 +616,36 @@ func TestACPPendingToolFlushReverseRequestsAndOverlongFrame(t *testing.T) {
 		}
 		if terminals := eventsOfType(got, engine.EventTerminalError); len(terminals) != 1 {
 			t.Fatalf("terminals = %#v, want 1", terminals)
+		}
+		runner.assertRetired(t)
+	})
+
+	t.Run("permission request without allow_once returns error instead of selecting allow_always", func(t *testing.T) {
+		runner := newFakeACPRunner(t, func(t *testing.T, proc *fakeACPProcess, _ command.ExecSpec) {
+			peer := newACPPeer(t, proc)
+			peer.handshake(acpCaps{load: true, resume: true})
+			peer.respond(peer.expectRequest("session/new"), agySessionResult("session-perm-deny", "gemini-4-carbon", "low"))
+			_ = peer.expectRequest("session/prompt")
+
+			peer.serverRequest("perm-always", "session/request_permission", map[string]any{
+				"options": []any{map[string]any{"optionId": "always-1", "kind": "allow_always"}},
+			})
+			permResp := peer.expectResponse("perm-always")
+			if got := nestedString(permResp, "error", "code"); got != "-32602" {
+				t.Fatalf("permission response = %#v, want -32602 error", permResp)
+			}
+			peer.expectStdinClose()
+		})
+
+		session := startFakeAgySession(t, engine.SessionOpts{CWD: t.TempDir()})
+		events, err := turnWithFakeRunner(t, session, engine.TurnInput{Prompt: "work", Intent: engine.IntentInspect}, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collectEvents(t, events, 2*time.Second)
+		terminals := eventsOfType(got, engine.EventTerminalError)
+		if len(terminals) != 1 || !strings.Contains(terminals[0].Text, "allow_once") {
+			t.Fatalf("terminals = %#v, want allow_once error", terminals)
 		}
 		runner.assertRetired(t)
 	})
@@ -832,7 +871,6 @@ func (w *trackedACPPipeWriter) Close() error {
 type acpCaps struct {
 	load   bool
 	resume bool
-	close  bool
 }
 
 type acpPeer struct {
@@ -864,9 +902,6 @@ func (p *acpPeer) handshake(caps acpCaps) {
 	sessionCaps := map[string]any{}
 	if caps.resume {
 		sessionCaps["resume"] = map[string]any{}
-	}
-	if caps.close {
-		sessionCaps["close"] = map[string]any{}
 	}
 	if caps.load {
 		sessionCaps["load"] = map[string]any{}

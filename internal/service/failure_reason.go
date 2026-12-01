@@ -47,7 +47,6 @@ var backendFailureClassPatterns = []backendFailureClassPattern{
 			"model_not_found",
 			"unrecognized_model",
 			"invalid model value",
-			"not recognized as a known model",
 		},
 	},
 }
