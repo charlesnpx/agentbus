@@ -20,12 +20,14 @@ import (
 
 const (
 	acpControlTimeout        = 30 * time.Second
+	acpSettledIdleTimeout    = 3 * time.Minute
 	progressEmissionInterval = time.Second
 )
 
 type acpDriver struct {
 	binary         string
 	controlTimeout time.Duration
+	idleTimeout    time.Duration
 	nextID         atomic.Uint64
 
 	mu     sync.Mutex
@@ -158,6 +160,21 @@ func (t *activeACPTurn) prompt(ctx context.Context, rpc *acpRPC, text string, ob
 	// session/prompt runs for the full turn duration and must not be capped by
 	// the short control RPC timeout.
 	result, err := rpc.awaitResponse(ctx, "session/prompt", requestID, observer)
+	if errors.Is(err, errACPSettledIdle) {
+		t.mu.Lock()
+		interrupting := t.interruptRequested
+		t.mu.Unlock()
+		if interrupting {
+			result, err = rpc.awaitResponse(ctx, "session/prompt", requestID, nil)
+		}
+	}
+	if errors.Is(err, errACPSettledIdle) {
+		// agy sometimes streams its final answer but never answers
+		// session/prompt. Cancel the stuck prompt so agy can accept a
+		// later turn, then report the streamed text as the result.
+		_ = writeACPCancel(rpc.conn, t.sessionID)
+		result, err = map[string]any{"stopReason": "end_turn"}, nil
+	}
 	if err != nil {
 		t.mu.Lock()
 		t.promptActive = false
@@ -237,6 +254,7 @@ func newACPDriver(binary string) *acpDriver {
 	return &acpDriver{
 		binary:         binary,
 		controlTimeout: acpControlTimeout,
+		idleTimeout:    acpSettledIdleTimeout,
 		active:         make(map[*duplex.Conn]*activeACPTurn),
 	}
 }
@@ -417,6 +435,7 @@ func (d *acpDriver) newRPC(conn *duplex.Conn, emit duplex.EmitFunc) *acpRPC {
 		conn:           conn,
 		emit:           emit,
 		controlTimeout: controlTimeout,
+		idleTimeout:    d.idleTimeout,
 	}
 }
 
@@ -452,7 +471,10 @@ type acpRPC struct {
 	conn           *duplex.Conn
 	emit           duplex.EmitFunc
 	controlTimeout time.Duration
+	idleTimeout    time.Duration
 }
+
+var errACPSettledIdle = errors.New("agy ACP went idle after its final message")
 
 type acpAgentCapabilities struct {
 	loadSession   bool
@@ -561,8 +583,11 @@ func (c *acpRPC) writeRequest(method string, params any) (string, error) {
 
 func (c *acpRPC) awaitResponse(ctx context.Context, method, id string, observer *acpTurnObserver) (any, error) {
 	for {
-		frame, err := c.nextFrame(ctx)
+		frame, err := c.nextTurnFrame(ctx, observer)
 		if err != nil {
+			if errors.Is(err, errACPSettledIdle) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%s response: %w", method, err)
 		}
 		if handled, err := c.handleServerRequest(frame); handled || err != nil {
@@ -579,6 +604,25 @@ func (c *acpRPC) awaitResponse(ctx context.Context, method, id string, observer 
 		}
 		if observer != nil {
 			observer.handle(frame)
+		}
+	}
+}
+
+// nextTurnFrame waits for the next frame. While a prompt is active it also
+// reports errACPSettledIdle when the turn looks finished and agy stays silent.
+func (c *acpRPC) nextTurnFrame(ctx context.Context, observer *acpTurnObserver) (duplex.Frame, error) {
+	if observer == nil || c.idleTimeout <= 0 {
+		return c.nextFrame(ctx)
+	}
+	for {
+		idleCtx, cancel := context.WithTimeout(ctx, c.idleTimeout)
+		frame, err := c.nextFrame(idleCtx)
+		cancel()
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return frame, err
+		}
+		if observer.settled() {
+			return duplex.Frame{}, errACPSettledIdle
 		}
 	}
 }
@@ -743,6 +787,7 @@ type acpTurnObserver struct {
 	pendingToolCalls   map[string]*acpToolCall
 	pendingToolCallIDs []string
 	emittedToolCallIDs map[string]struct{}
+	lastUpdateWasText  bool
 }
 
 type acpToolCall struct {
@@ -764,15 +809,18 @@ func (o *acpTurnObserver) handle(frame duplex.Frame) {
 		content, _ := firstMap(update, "content")
 		if text, _ := content["text"].(string); text != "" {
 			o.text.WriteString(text)
+			o.lastUpdateWasText = true
 			o.emitEvent(engine.Event{Type: engine.EventAgentText, Text: text})
 		}
 	case "agent_thought_chunk":
+		o.lastUpdateWasText = false
 		content, _ := firstMap(update, "content")
 		if text, _ := content["text"].(string); text != "" {
 			o.emitEvent(engine.Event{Type: engine.EventReasoning, Text: text})
 		}
 		o.emitProgress()
 	case "tool_call", "tool_call_update":
+		o.lastUpdateWasText = false
 		o.handleToolUse(update)
 	case "config_option_update":
 		o.handleConfigOptionUpdate(update)
@@ -944,6 +992,10 @@ func (o *acpTurnObserver) emitProgress() {
 
 func (o *acpTurnObserver) resultText() string {
 	return o.text.String()
+}
+
+func (o *acpTurnObserver) settled() bool {
+	return o.lastUpdateWasText && len(o.pendingToolCalls) == 0
 }
 
 func (o *acpTurnObserver) emitEvent(event engine.Event) {

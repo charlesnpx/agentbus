@@ -873,6 +873,67 @@ type acpCaps struct {
 	resume bool
 }
 
+func TestACPSettledIdlePromptCompletesWithStreamedText(t *testing.T) {
+	driver := newACPDriver("fake-agy")
+	driver.idleTimeout = 100 * time.Millisecond
+	backend := &cliadapter.Backend{
+		NameValue:      "agy",
+		Binary:         "fake-agy",
+		MinimumVersion: MinimumKnownGoodVersion,
+		StreamSchema:   StreamSchema,
+		Driver:         driver,
+	}
+	runner := newFakeACPRunner(t, func(t *testing.T, proc *fakeACPProcess, _ command.ExecSpec) {
+		peer := newACPPeer(t, proc)
+		peer.handshake(acpCaps{load: true, resume: true})
+		peer.respond(peer.expectRequest("session/new"), agySessionResult("session-idle", "gemini-4-neon", "high"))
+		_ = peer.expectRequest("session/prompt")
+		peer.notify("session/update", map[string]any{
+			"sessionId":     "session-idle",
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-slow",
+			"name":          "run_command",
+			"status":        "in_progress",
+		})
+		time.Sleep(250 * time.Millisecond)
+		peer.notify("session/update", map[string]any{
+			"sessionId":     "session-idle",
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-slow",
+			"status":        "completed",
+		})
+		peer.notify("session/update", map[string]any{
+			"sessionId":     "session-idle",
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "final report"},
+		})
+		peer.notify("session/update", map[string]any{
+			"sessionId":     "session-idle",
+			"sessionUpdate": "usage_update",
+			"used":          10,
+			"size":          100,
+		})
+		peer.expectNotification("session/cancel")
+	})
+
+	session, err := backend.Start(context.Background(), engine.SessionOpts{CWD: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := turnWithFakeRunner(t, session, engine.TurnInput{Prompt: "review", Intent: engine.IntentInspect}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collectEvents(t, events, 2*time.Second)
+	results := eventsOfType(got, engine.EventResultMessage)
+	if len(results) != 1 || results[0].Text != "final report" {
+		t.Fatalf("settled idle prompt events = %#v", got)
+	}
+	if terminals := eventsOfType(got, engine.EventTerminalError); len(terminals) != 0 {
+		t.Fatalf("unexpected terminal errors: %#v", terminals)
+	}
+}
+
 type acpPeer struct {
 	t       *testing.T
 	proc    *fakeACPProcess
