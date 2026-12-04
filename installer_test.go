@@ -71,8 +71,10 @@ func TestInstallerPlanJSONWithoutGoOnPath(t *testing.T) {
 	if result.Schema != 1 || result.Name != "agentbus" || result.Version != version || result.Operation != "plan" || result.Kind != "delegated" {
 		t.Fatalf("plan result = %+v", result)
 	}
-	if len(result.Setup) != 1 || result.Setup[0].Kind != "executable" || result.Setup[0].Executable != "go" {
-		t.Fatalf("setup = %+v", result.Setup)
+	for _, req := range result.Setup {
+		if req.Executable == "go" {
+			t.Fatalf("setup requires go, but release binaries make it optional: %+v", result.Setup)
+		}
 	}
 	if len(result.Targets) != 1 {
 		t.Fatalf("targets = %+v, want only tools", result.Targets)
@@ -380,20 +382,22 @@ func runCommand(cmd *exec.Cmd) (string, string, error) {
 func offlineGoEnv(t *testing.T) []string {
 	t.Helper()
 	return commandEnv(t, map[string]string{
-		"GOCACHE":    privateTmpDir(t, "agentbus-gocache-*"),
-		"GOMODCACHE": offlineSeededModCache(t),
-		"GOPROXY":    "off",
-		"GOSUMDB":    "off",
+		"GOCACHE":               privateTmpDir(t, "agentbus-gocache-*"),
+		"GOMODCACHE":            offlineSeededModCache(t),
+		"GOPROXY":               "off",
+		"GOSUMDB":               "off",
+		"AGENTBUS_INSTALL_FROM": "source",
 	})
 }
 
 func offlineInstallerEnv(t *testing.T, overrides map[string]string) []string {
 	t.Helper()
 	base := map[string]string{
-		"GOCACHE":    privateTmpDir(t, "agentbus-gocache-*"),
-		"GOMODCACHE": offlineSeededModCache(t),
-		"GOPROXY":    "off",
-		"GOSUMDB":    "off",
+		"GOCACHE":               privateTmpDir(t, "agentbus-gocache-*"),
+		"GOMODCACHE":            offlineSeededModCache(t),
+		"GOPROXY":               "off",
+		"GOSUMDB":               "off",
+		"AGENTBUS_INSTALL_FROM": "source",
 	}
 	for key, value := range overrides {
 		base[key] = value
@@ -404,13 +408,14 @@ func offlineInstallerEnv(t *testing.T, overrides map[string]string) []string {
 func releaseCheckEnv(t *testing.T, gitBin string, headTag string) []string {
 	t.Helper()
 	env := map[string]string{
-		"FAKE_GIT_TAG": headTag,
-		"GOCACHE":      privateTmpDir(t, "agentbus-gocache-*"),
-		"GOMODCACHE":   offlineSeededModCache(t),
-		"GOFLAGS":      "-buildvcs=false",
-		"GOPROXY":      "off",
-		"GOSUMDB":      "off",
-		"PATH":         gitBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_GIT_TAG":          headTag,
+		"GOCACHE":               privateTmpDir(t, "agentbus-gocache-*"),
+		"GOMODCACHE":            offlineSeededModCache(t),
+		"GOFLAGS":               "-buildvcs=false",
+		"GOPROXY":               "off",
+		"GOSUMDB":               "off",
+		"AGENTBUS_INSTALL_FROM": "source",
+		"PATH":                  gitBin + string(os.PathListSeparator) + os.Getenv("PATH"),
 	}
 	return commandEnv(t, env)
 }
@@ -532,4 +537,127 @@ func containsWarningText(warnings []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func writeFakeRelease(t *testing.T, version string, binary []byte, checksumOverride string) string {
+	t.Helper()
+	asset := fmt.Sprintf("agentbus_%s_%s.tar.gz", releaseOS(t), releaseArch(t))
+	base := t.TempDir()
+	dir := filepath.Join(base, "v"+version)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "agentbus"), binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, asset)
+	if out, err := exec.Command("tar", "-czf", archive, "-C", src, "agentbus").CombinedOutput(); err != nil {
+		t.Fatalf("tar: %v: %s", err, out)
+	}
+	sum := checksumOverride
+	if sum == "" {
+		sum = fileSHA256(t, archive)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "checksums.txt"), []byte(sum+"  "+asset+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return "file://" + base
+}
+
+func releaseOS(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("uname", "-s").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func releaseArch(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("uname", "-m").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch arch := strings.TrimSpace(string(out)); arch {
+	case "aarch64":
+		return "arm64"
+	case "amd64":
+		return "x86_64"
+	default:
+		return arch
+	}
+}
+
+func TestInstallerInstallsVerifiedReleaseBinaryWithoutGo(t *testing.T) {
+	root := repoRoot(t)
+	version := readVersion(t, root)
+	binary := []byte("#!/bin/sh\necho release-agentbus\n")
+	stage := t.TempDir()
+
+	cmd := installerCommand(t, root, "--install", "--target", "tools", "--json", "--install-root", stage)
+	cmd.Env = commandEnv(t, map[string]string{
+		"PATH":                      "/usr/bin:/bin",
+		"AGENTBUS_RELEASE_BASE_URL": writeFakeRelease(t, version, binary, ""),
+	})
+	stdout, stderr, err := runCommand(cmd)
+	if err != nil {
+		t.Fatalf("install failed: %v stderr=%s stdout=%s", err, stderr, stdout)
+	}
+	result := decodeInstallerResult(t, stdout)
+	tool := result.Targets["tools"].Files[0]
+	got, err := os.ReadFile(tool.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, binary) {
+		t.Fatalf("installed binary = %q, want release binary", got)
+	}
+	if tool.SHA256 != fileSHA256(t, tool.Path) {
+		t.Fatalf("reported sha256 %s does not match installed file", tool.SHA256)
+	}
+	if containsWarningText(result.Warnings, "built from source") {
+		t.Fatalf("warnings = %#v, want release install", result.Warnings)
+	}
+}
+
+func TestInstallerRejectsReleaseChecksumMismatch(t *testing.T) {
+	root := repoRoot(t)
+	version := readVersion(t, root)
+	stage := t.TempDir()
+
+	cmd := installerCommand(t, root, "--install", "--target", "tools", "--json", "--install-root", stage)
+	cmd.Env = commandEnv(t, map[string]string{
+		"PATH":                      "/usr/bin:/bin",
+		"AGENTBUS_RELEASE_BASE_URL": writeFakeRelease(t, version, []byte("binary"), strings.Repeat("0", 64)),
+	})
+	stdout, stderr, err := runCommand(cmd)
+	if err == nil {
+		t.Fatalf("install succeeded despite checksum mismatch: stdout=%s", stdout)
+	}
+	if !strings.Contains(stderr, "checksum mismatch") {
+		t.Fatalf("stderr = %q, want checksum mismatch", stderr)
+	}
+	if _, statErr := os.Stat(filepath.Join(stage, ".local", "bin", "agentbus")); !os.IsNotExist(statErr) {
+		t.Fatalf("binary installed despite checksum mismatch: %v", statErr)
+	}
+}
+
+func TestInstallerFallsBackToSourceWhenReleaseMissing(t *testing.T) {
+	root := repoRoot(t)
+	stage := t.TempDir()
+
+	cmd := installerCommand(t, root, "--install", "--target", "tools", "--json", "--install-root", stage)
+	cmd.Env = offlineInstallerEnv(t, map[string]string{
+		"AGENTBUS_INSTALL_FROM":     "auto",
+		"AGENTBUS_RELEASE_BASE_URL": "file://" + t.TempDir(),
+	})
+	stdout, stderr, err := runCommand(cmd)
+	if err != nil {
+		t.Fatalf("install failed: %v stderr=%s stdout=%s", err, stderr, stdout)
+	}
+	if warnings := decodeInstallerResult(t, stdout).Warnings; !containsWarningText(warnings, "built from source") {
+		t.Fatalf("warnings = %#v, want source fallback warning", warnings)
+	}
 }
