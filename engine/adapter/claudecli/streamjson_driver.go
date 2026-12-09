@@ -63,8 +63,8 @@ type claudeStream struct {
 	// message_start. If it does not, this flag could suppress that later
 	// message's completed text after the prior message emitted partial text.
 	partialAgentTextEmitted bool
-	pendingAuthFrame        map[string]any
-	pendingAuthFailure      *engine.ProviderFailureError
+	pendingAPIFailureFrame  map[string]any
+	pendingAPIFailure       *engine.ProviderFailureError
 }
 
 func newStreamJSONDriver(binary string) *streamJSONDriver {
@@ -121,6 +121,12 @@ func (d *streamJSONDriver) RunTurn(ctx context.Context, conn *duplex.Conn, resum
 	for {
 		frame, err := stream.nextFrame(ctx)
 		if err != nil {
+			if errors.Is(err, duplex.ErrBackendExitedBeforeTerminal) && stream.pendingAPIFailure != nil {
+				failure := stream.pendingAPIFailure
+				stream.pendingAPIFailure = nil
+				stream.pendingAPIFailureFrame = nil
+				return sessionID, failure
+			}
 			return sessionID, err
 		}
 		terminal, err := stream.handleFrame(ctx, frame, &sessionID)
@@ -659,9 +665,9 @@ func (s *claudeStream) handleAssistant(obj map[string]any) {
 		text := textFrom(obj)
 		event := claudeTerminalError(text, obj)
 		var failure *engine.ProviderFailureError
-		if errors.As(event.Err, &failure) && failure != nil && failure.Evidence.Class == "authentication" {
-			s.pendingAuthFrame = obj
-			s.pendingAuthFailure = failure
+		if errors.As(event.Err, &failure) && failure != nil && failure.Evidence.Class != "" {
+			s.pendingAPIFailureFrame = obj
+			s.pendingAPIFailure = failure
 			return
 		}
 	}
@@ -785,11 +791,11 @@ func (s *claudeStream) emitThinking(source, metadata map[string]any) {
 }
 
 func (s *claudeStream) emitResult(obj map[string]any) error {
-	if s.pendingAuthFailure != nil {
-		failure := s.pendingAuthFailure
-		frame := s.pendingAuthFrame
-		s.pendingAuthFailure = nil
-		s.pendingAuthFrame = nil
+	if s.pendingAPIFailure != nil {
+		failure := s.pendingAPIFailure
+		frame := s.pendingAPIFailureFrame
+		s.pendingAPIFailure = nil
+		s.pendingAPIFailureFrame = nil
 		if !isClaudeSuccessResult(obj) {
 			return failure
 		}
@@ -840,7 +846,9 @@ func claudeProviderFailure(metadata map[string]any, fallbackMessage string) (eng
 			if index == 0 {
 				code = firstString(object, "code", "error_code", "errorCode")
 				if code == "" && boolValue(object["is_api_error_message"]) {
-					code = firstString(object, "error")
+					if _, isMap := object["error"].(map[string]any); !isMap {
+						code = firstString(object, "error")
+					}
 				}
 			} else {
 				code = firstString(object, "code", "type", "error_code", "errorCode")
@@ -870,7 +878,7 @@ func claudeProviderFailure(metadata map[string]any, fallbackMessage string) (eng
 func classifyClaudeProviderFailure(code, message string, objects []map[string]any) string {
 	normalized := normalizeClaudeFailureCode(code)
 	switch normalized {
-	case "ratelimit", "ratelimiterror", "usagelimit", "usagelimiterror", "quotaexceeded", "quotaerror":
+	case "ratelimit", "ratelimiterror", "usagelimit", "usagelimiterror", "usagelimitreached", "quotaexceeded", "quotaerror":
 		return "usage_limit"
 	case "authentication", "authenticationerror", "authenticationfailed", "unauthorized", "invalidapikey", "invalidtoken":
 		return "authentication"
@@ -882,12 +890,25 @@ func classifyClaudeProviderFailure(code, message string, objects []map[string]an
 		return "content_policy"
 	}
 	for _, object := range objects {
-		if status := firstNumber(object, "status", "status_code", "statusCode"); status == 401 {
+		switch firstNumber(object, "status", "status_code", "statusCode") {
+		case 401:
 			return "authentication"
+		case 429:
+			return "usage_limit"
+		case 529:
+			return "provider_overloaded"
 		}
 	}
 	text := strings.ToLower(message)
-	if strings.Contains(text, "rate limited") || strings.Contains(text, "rate limit exceeded") || strings.Contains(text, "usage limit") || strings.Contains(text, "quota exceeded") {
+	if strings.Contains(text, "rate limited") ||
+		strings.Contains(text, "rate limit exceeded") ||
+		strings.Contains(text, "usage limit") ||
+		strings.Contains(text, "quota exceeded") ||
+		strings.Contains(text, "hit your limit") ||
+		strings.Contains(text, "five-hour limit") ||
+		strings.Contains(text, "5-hour limit") ||
+		strings.Contains(text, "weekly limit") ||
+		strings.Contains(text, "session limit") {
 		return "usage_limit"
 	}
 	return ""
