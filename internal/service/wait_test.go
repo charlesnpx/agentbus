@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -374,9 +375,9 @@ func TestJobWaitQuietAndCursorResetAndPruning(t *testing.T) {
 		t.Fatalf("first quiet wait = %+v", res1)
 	}
 
-	// Verify cursor recorded q[jobID] == baseTime+3m unix milliseconds.
+	// Verify cursor recorded qs[record.Seq] == baseTime+3m unix milliseconds.
 	decodedCursor, err := decodeJobWaitCursor(res1.Cursor)
-	if err != nil || decodedCursor.QuietCheckedAt[jobID] != baseTime.Add(3*time.Minute).UnixMilli() {
+	if err != nil || decodedCursor.QuietCheckedAt[record.Seq] != baseTime.Add(3*time.Minute).UnixMilli() {
 		t.Fatalf("decoded cursor = %+v err=%v", decodedCursor, err)
 	}
 
@@ -482,12 +483,11 @@ func TestJobWaitQuietAndCursorResetAndPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(finalCursor.QuietCheckedAt) != 0 {
-		t.Fatalf("cursor.QuietCheckedAt = %+v, want pruned for terminal job", finalCursor.QuietCheckedAt)
+	if len(finalCursor.QuietCheckedAt) != 0 || len(finalCursor.FirstChecked) != 0 {
+		t.Fatalf("cursor = %+v, want QuietCheckedAt and FirstChecked pruned for terminal job", finalCursor)
 	}
-	// Verify raw cursor JSON uses compact schema keys ("f", not "q").
 	rawJSON, err := base64.RawURLEncoding.DecodeString(res5.Cursor)
-	if err != nil || !strings.Contains(string(rawJSON), `"f"`) || strings.Contains(string(rawJSON), `"q"`) {
+	if err != nil || !strings.Contains(string(rawJSON), `"fs"`) || strings.Contains(string(rawJSON), `"qs"`) || strings.Contains(string(rawJSON), `"cs"`) || strings.Contains(string(rawJSON), `"f":`) || strings.Contains(string(rawJSON), `"q":`) {
 		t.Fatalf("raw cursor JSON = %s (err=%v)", rawJSON, err)
 	}
 }
@@ -593,8 +593,8 @@ func TestJobWaitQueuedTooLong(t *testing.T) {
 		t.Fatalf("second queued_too_long wait = %+v, want timed out (suppressed by cursor)", second)
 	}
 	decodedSecond, err := decodeJobWaitCursor(second.Cursor)
-	if err != nil || len(decodedSecond.QueuedNotified) != 1 || decodedSecond.QueuedNotified[0] != jobID {
-		t.Fatalf("second cursor = %+v err=%v, want jobID retained while still queued", decodedSecond, err)
+	if err != nil || len(decodedSecond.QueuedNotified) != 1 || decodedSecond.QueuedNotified[0] != record.Seq {
+		t.Fatalf("second cursor = %+v err=%v, want seq %d retained while still queued", decodedSecond, err, record.Seq)
 	}
 
 	// Leaving the queue prunes the job from cursor.QueuedNotified so re-entering the queue emits again.
@@ -1115,5 +1115,315 @@ func TestJobWaitPipelinedFrameStillDetectsClientDisconnect(t *testing.T) {
 	case <-serveDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("connection.serve did not exit promptly after disconnect with pipelined frame")
+	}
+}
+
+func TestJobWaitCompactCursorWithManyFinishedJobs(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const finishedCount = 200
+	tags := map[string]string{"batch": "compact"}
+	for i := range finishedCount {
+		jobID := submitTaggedJobForWaitTest(t, server, "ws-compact", fmt.Sprintf("req-%03d", i), "fake", tags)
+		if _, err := store.MarkTerminal(jobID, jobstore.TerminalUpdate{
+			State:      protocol.PublicStateCompleted,
+			Cleanup:    protocol.CleanupClean,
+			FinishedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ignored := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		Tags:           tags,
+		IgnoreFinished: true,
+		TimeoutMS:      20,
+	}))
+	if !ignored.TimedOut || len(ignored.Events) != 0 {
+		t.Fatalf("ignoreFinished wait = %+v, want timed out with no events", ignored)
+	}
+	if len(ignored.Cursor) > 32 {
+		t.Fatalf("ignoreFinished cursor len = %d (%q), want <= 32 bytes", len(ignored.Cursor), ignored.Cursor)
+	}
+	t.Logf("idle cursor after %d finished jobs: %q (%d bytes)", finishedCount, ignored.Cursor, len(ignored.Cursor))
+
+	// A newly finished job is caught using the compact cursor, and the cursor stays small.
+	nextJob := submitTaggedJobForWaitTest(t, server, "ws-compact", "req-next", "fake", tags)
+	if _, err := store.MarkTerminal(nextJob, jobstore.TerminalUpdate{
+		State:      protocol.PublicStateCompleted,
+		Cleanup:    protocol.CleanupClean,
+		FinishedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	caught := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		Tags:      tags,
+		Cursor:    ignored.Cursor,
+		TimeoutMS: 1000,
+	}))
+	if caught.TimedOut || len(caught.Events) != 1 || caught.Events[0].JobID != nextJob {
+		t.Fatalf("incremental wait = %+v, want only %s", caught, nextJob)
+	}
+	if len(caught.Cursor) > 32 {
+		t.Fatalf("incremental cursor len = %d (%q), want <= 32 bytes", len(caught.Cursor), caught.Cursor)
+	}
+
+	// Repeating with the updated cursor suppresses all 201 finished jobs.
+	quiet := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		Tags:      tags,
+		Cursor:    caught.Cursor,
+		TimeoutMS: 20,
+	}))
+	if !quiet.TimedOut || len(quiet.Events) != 0 {
+		t.Fatalf("repeat wait = %+v, want timed out with no events", quiet)
+	}
+}
+
+func TestJobWaitFirstCheckPrunedWhenTerminal(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+	jobID := submitTaggedJobForWaitTest(t, server, "ws-fc-prune", "req-fc-prune", "fake", nil)
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := store.MarkStarting(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := started.StartedAt.Add(2 * time.Minute)
+	server.waitNowFn = func() time.Time { return now }
+
+	first := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		JobIDs:            []string{jobID},
+		TimeoutMS:         1000,
+		FirstCheckAfterMS: int64(time.Minute / time.Millisecond),
+	}))
+	if first.TimedOut || len(first.Events) != 1 || first.Events[0].Event != protocol.WaitEventFirstCheck {
+		t.Fatalf("first_check wait = %+v", first)
+	}
+	decodedFirst, err := decodeJobWaitCursor(first.Cursor)
+	if err != nil || len(decodedFirst.FirstChecked) != 1 || decodedFirst.FirstChecked[0] != started.Seq {
+		t.Fatalf("first cursor = %+v err=%v, want FirstChecked=[%d]", decodedFirst, err, started.Seq)
+	}
+
+	if _, err := store.MarkTerminal(jobID, jobstore.TerminalUpdate{
+		State:      protocol.PublicStateCompleted,
+		Cleanup:    protocol.CleanupClean,
+		FinishedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finished := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		JobIDs:            []string{jobID},
+		Cursor:            first.Cursor,
+		TimeoutMS:         1000,
+		FirstCheckAfterMS: int64(time.Minute / time.Millisecond),
+	}))
+	if finished.TimedOut || len(finished.Events) != 1 || finished.Events[0].Event != protocol.WaitEventFinished {
+		t.Fatalf("terminal wait = %+v", finished)
+	}
+	decodedFinished, err := decodeJobWaitCursor(finished.Cursor)
+	if err != nil || len(decodedFinished.FirstChecked) != 0 {
+		t.Fatalf("terminal cursor = %+v err=%v, want FirstChecked pruned", decodedFinished, err)
+	}
+}
+
+func TestJobWaitOutOfOrderAndIdenticalFinishedAt(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := map[string]string{"order": "skew"}
+	const totalJobs = 12
+	jobIDs := make([]string, totalJobs)
+	for i := range totalJobs {
+		jobIDs[i] = submitTaggedJobForWaitTest(t, server, "ws-skew", fmt.Sprintf("req-%02d", i), "fake", tags)
+	}
+
+	ts := time.Date(2026, time.December, 9, 14, 0, 0, 0, time.UTC)
+	if _, err := store.MarkTerminal(jobIDs[0], jobstore.TerminalUpdate{
+		State:      protocol.PublicStateCompleted,
+		Cleanup:    protocol.CleanupClean,
+		FinishedAt: ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res1 := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		Tags:      tags,
+		TimeoutMS: 1000,
+	}))
+	if len(res1.Events) != 1 || res1.Events[0].JobID != jobIDs[0] {
+		t.Fatalf("res1 = %+v, want %s", res1, jobIDs[0])
+	}
+
+	// Complete remaining jobs concurrently with earlier or identical FinishedAt timestamps.
+	errCh := make(chan error, totalJobs-1)
+	var wg sync.WaitGroup
+	for i := 1; i < totalJobs; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			finishedAt := ts
+			if idx%2 == 1 {
+				finishedAt = ts.Add(-time.Duration(idx) * time.Second)
+			}
+			if _, err := store.MarkTerminal(jobIDs[idx], jobstore.TerminalUpdate{
+				State:      protocol.PublicStateCompleted,
+				Cleanup:    protocol.CleanupClean,
+				FinishedAt: finishedAt,
+			}); err != nil {
+				errCh <- err
+				return
+			}
+			server.notifyWaiters()
+		}(i)
+	}
+
+	seen := map[string]bool{jobIDs[0]: true}
+	cursor := res1.Cursor
+	deadline := time.Now().Add(5 * time.Second)
+	for len(seen) < totalJobs {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after seeing %d/%d finished jobs", len(seen), totalJobs)
+		}
+		res := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+			Tags:      tags,
+			Cursor:    cursor,
+			TimeoutMS: 1000,
+		}))
+		cursor = res.Cursor
+		for _, ev := range res.Events {
+			if ev.Event != protocol.WaitEventFinished {
+				t.Fatalf("unexpected event = %+v", ev)
+			}
+			if seen[ev.JobID] {
+				t.Fatalf("duplicate finished event for %s", ev.JobID)
+			}
+			seen[ev.JobID] = true
+		}
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent MarkTerminal error: %v", err)
+	}
+}
+
+func TestJobWaitLegacyCursorMigration(t *testing.T) {
+	var clockMu sync.Mutex
+	baseTime := time.Date(2026, time.December, 9, 15, 0, 0, 0, time.UTC)
+	now := baseTime.Add(6 * time.Minute)
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+	server.waitNowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := map[string]string{"mig": "v020"}
+	finishedID := submitTaggedJobForWaitTest(t, server, "ws-mig", "req-fin", "fake", tags)
+	runningID := submitTaggedJobForWaitTest(t, server, "ws-mig", "req-run", "fake", tags)
+	queuedID := submitTaggedJobForWaitTest(t, server, "ws-mig", "req-q", "fake", tags)
+
+	if _, err := store.MarkTerminal(finishedID, jobstore.TerminalUpdate{
+		State:      protocol.PublicStateCompleted,
+		Cleanup:    protocol.CleanupClean,
+		FinishedAt: baseTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runningRec, err := store.MarkStarting(runningID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedRec, err := store.Get(queuedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = runningRec.StartedAt.Add(6 * time.Minute)
+
+	legacyPayload, err := json.Marshal(map[string]any{
+		"f": []string{finishedID},
+		"c": []string{runningID, finishedID},
+		"l": []string{queuedID},
+		"q": map[string]int64{
+			runningID:  now.Add(-1 * time.Minute).UnixMilli(),
+			finishedID: baseTime.UnixMilli(),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCursor := base64.RawURLEncoding.EncodeToString(legacyPayload)
+
+	waitDone := make(chan requestOutcome, 1)
+	go func() {
+		waitDone <- server.handleJobWait(context.Background(), mustJSON(t, protocol.JobWaitParams{
+			Tags:              tags,
+			Cursor:            legacyCursor,
+			TimeoutMS:         1000,
+			QuietAfterMS:      int64((3 * time.Minute) / time.Millisecond),
+			QueuedAfterMS:     int64((5 * time.Minute) / time.Millisecond),
+			FirstCheckAfterMS: int64((1 * time.Minute) / time.Millisecond),
+		}))
+	}()
+	time.Sleep(25 * time.Millisecond)
+	clockMu.Lock()
+	now = now.Add(2 * time.Second)
+	clockMu.Unlock()
+	server.notifyWaiters()
+
+	res := waitResultForTest(t, <-waitDone)
+	if !res.TimedOut || len(res.Events) != 0 {
+		t.Fatalf("legacy cursor wait = %+v, want timed out with all legacy states suppressed", res)
+	}
+
+	rawJSON, err := base64.RawURLEncoding.DecodeString(res.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, legacyKey := range []string{`"f":`, `"c":`, `"l":`, `"q":`} {
+		if strings.Contains(string(rawJSON), legacyKey) {
+			t.Fatalf("migrated cursor %s still contains legacy key %s", rawJSON, legacyKey)
+		}
+	}
+	decoded, err := decodeJobWaitCursor(res.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.FinishedSeq == 0 ||
+		len(decoded.FirstChecked) != 1 || decoded.FirstChecked[0] != runningRec.Seq ||
+		len(decoded.QueuedNotified) != 1 || decoded.QueuedNotified[0] != queuedRec.Seq ||
+		len(decoded.QuietCheckedAt) != 1 || decoded.QuietCheckedAt[runningRec.Seq] == 0 {
+		t.Fatalf("migrated cursor = %+v, want fs>0, cs=[%d], ls=[%d], qs[%d]>0", decoded, runningRec.Seq, queuedRec.Seq, runningRec.Seq)
+	}
+}
+
+func TestJobWaitRejectsZeroSequenceInCursor(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+	for _, rawJSON := range []string{
+		`{"cs":[0]}`,
+		`{"ls":[0]}`,
+		`{"qs":{"0":1000}}`,
+		`{"fs":-1}`,
+	} {
+		t.Run(rawJSON, func(t *testing.T) {
+			token := base64.RawURLEncoding.EncodeToString([]byte(rawJSON))
+			outcome := waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+				WorkspaceKey: "ws-bad-seq",
+				Cursor:       token,
+				TimeoutMS:    1000,
+			})
+			if outcome.err == nil || outcome.err.Data.Code != protocol.ErrorInvalidTaskSpec {
+				t.Fatalf("outcome = %+v, want invalid_task_spec", outcome.err)
+			}
+		})
 	}
 }

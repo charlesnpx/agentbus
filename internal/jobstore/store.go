@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -170,6 +171,8 @@ type Record struct {
 	ResultSHA256           string                      `json:"resultSHA256,omitempty"`
 	ResultBytes            int64                       `json:"resultBytes,omitempty"`
 	Artifacts              ArtifactPaths               `json:"artifacts"`
+	Seq                    uint64                      `json:"seq,omitempty"`
+	TerminalSeq            uint64                      `json:"terminalSeq,omitempty"`
 }
 
 // SessionHomeRetained reports whether this record's backend session home is
@@ -346,6 +349,9 @@ func Open(path string) (*Store, error) {
 	if err == nil {
 		err = store.verifyIntegrity()
 	}
+	if err == nil {
+		err = store.backfillSequences()
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, typedOpenError(path, err)
@@ -430,6 +436,129 @@ func (store *Store) verifyIntegrity() error {
 		for err := range tx.Check() {
 			if err != nil {
 				return fmt.Errorf("%w: bbolt integrity check: %v", ErrCorrupt, err)
+			}
+		}
+		return nil
+	})
+}
+
+func (store *Store) backfillSequences() error {
+	needsBackfill := false
+	err := store.view(func(tx *bolt.Tx) error {
+		jobs := tx.Bucket(bucketJobs)
+		if jobs == nil {
+			return fmt.Errorf("%w: missing jobs bucket", ErrCorrupt)
+		}
+		return jobs.ForEach(func(key, value []byte) error {
+			if value == nil {
+				return fmt.Errorf("%w: nested jobs bucket %q", ErrCorrupt, key)
+			}
+			record, err := decodeRecord(value, string(key))
+			if err != nil {
+				// Leave corrupt records untouched so Open stays resilient and
+				// individual reads still surface ErrCorrupt on demand.
+				return nil
+			}
+			if record.Seq == 0 || (record.State.IsTerminal() && record.TerminalSeq == 0) {
+				needsBackfill = true
+			}
+			return nil
+		})
+	})
+	if err != nil || !needsBackfill {
+		return err
+	}
+
+	return store.update(func(tx *bolt.Tx) error {
+		requests, jobs, err := requiredBuckets(tx)
+		if err != nil {
+			return err
+		}
+		var (
+			records         []Record
+			missingSeq      []int
+			missingTerminal []int
+			modified        []bool
+			maxSeq          uint64
+			maxTerminalSeq  uint64
+		)
+		if err := jobs.ForEach(func(key, value []byte) error {
+			if value == nil {
+				return fmt.Errorf("%w: nested jobs bucket %q", ErrCorrupt, key)
+			}
+			record, err := decodeRecord(value, string(key))
+			if err != nil {
+				return nil
+			}
+			if record.Seq > maxSeq {
+				maxSeq = record.Seq
+			}
+			if record.TerminalSeq > maxTerminalSeq {
+				maxTerminalSeq = record.TerminalSeq
+			}
+			idx := len(records)
+			records = append(records, record)
+			dirty := false
+			if record.Seq == 0 {
+				missingSeq = append(missingSeq, idx)
+				dirty = true
+			}
+			if record.State.IsTerminal() && record.TerminalSeq == 0 {
+				missingTerminal = append(missingTerminal, idx)
+				dirty = true
+			}
+			modified = append(modified, dirty)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(missingSeq) == 0 && len(missingTerminal) == 0 {
+			return nil
+		}
+		if requests.Sequence() < maxSeq {
+			if err := requests.SetSequence(maxSeq); err != nil {
+				return err
+			}
+		}
+		if jobs.Sequence() < maxTerminalSeq {
+			if err := jobs.SetSequence(maxTerminalSeq); err != nil {
+				return err
+			}
+		}
+		sort.Slice(missingSeq, func(i, j int) bool {
+			a, b := records[missingSeq[i]], records[missingSeq[j]]
+			if a.CreatedAt.Equal(b.CreatedAt) {
+				return a.JobID < b.JobID
+			}
+			return a.CreatedAt.Before(b.CreatedAt)
+		})
+		for _, idx := range missingSeq {
+			seq, err := requests.NextSequence()
+			if err != nil {
+				return err
+			}
+			records[idx].Seq = seq
+		}
+		sort.Slice(missingTerminal, func(i, j int) bool {
+			a, b := records[missingTerminal[i]], records[missingTerminal[j]]
+			if a.FinishedAt != nil && b.FinishedAt != nil && !a.FinishedAt.Equal(*b.FinishedAt) {
+				return a.FinishedAt.Before(*b.FinishedAt)
+			}
+			return a.JobID < b.JobID
+		})
+		for _, idx := range missingTerminal {
+			seq, err := jobs.NextSequence()
+			if err != nil {
+				return err
+			}
+			records[idx].TerminalSeq = seq
+		}
+		for idx, dirty := range modified {
+			if !dirty {
+				continue
+			}
+			if err := putRecord(jobs, records[idx]); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -536,6 +665,11 @@ func (store *Store) submitTx(key RequestKey, taskSpec []byte, mk func(id string,
 		if err := validateRecord(record); err != nil {
 			return err
 		}
+		seq, err := requests.NextSequence()
+		if err != nil {
+			return err
+		}
+		record.Seq = seq
 		// Put the job first, then the binding, in this one transaction. An
 		// error after the first Put rolls both writes back.
 		if err := putRecord(jobs, record); err != nil {
@@ -602,6 +736,70 @@ func (store *Store) List() ([]Record, error) {
 		return nil, err
 	}
 	return records, nil
+}
+
+// ListSnapshot returns all records ordered by job ID along with the terminal
+// sequence watermark observed in the same read transaction.
+func (store *Store) ListSnapshot() (records []Record, terminalSeq uint64, err error) {
+	err = store.view(func(tx *bolt.Tx) error {
+		jobs := tx.Bucket(bucketJobs)
+		if jobs == nil {
+			return fmt.Errorf("%w: missing jobs bucket", ErrCorrupt)
+		}
+		terminalSeq = jobs.Sequence()
+		return jobs.ForEach(func(key, value []byte) error {
+			if value == nil {
+				return fmt.Errorf("%w: nested jobs bucket %q", ErrCorrupt, key)
+			}
+			record, err := decodeRecord(value, string(key))
+			if err != nil {
+				return err
+			}
+			records = append(records, record)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return records, terminalSeq, nil
+}
+
+// GetManySnapshot returns the unique requested records in input order along
+// with the terminal sequence watermark observed in the same read transaction.
+// If any ID is absent, missingID names that ID and err wraps ErrNotFound.
+func (store *Store) GetManySnapshot(ids []string) (records []Record, terminalSeq uint64, missingID string, err error) {
+	records = make([]Record, 0, len(ids))
+	err = store.view(func(tx *bolt.Tx) error {
+		jobs := tx.Bucket(bucketJobs)
+		if jobs == nil {
+			return fmt.Errorf("%w: missing jobs bucket", ErrCorrupt)
+		}
+		terminalSeq = jobs.Sequence()
+		seen := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			if err := validateJobID(id); err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalid, err)
+			}
+			record, err := getRecord(jobs, id)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					missingID = id
+				}
+				return err
+			}
+			records = append(records, record)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, missingID, err
+	}
+	return records, terminalSeq, "", nil
 }
 
 // ListPage returns up to limit records after afterID in job-ID order. more is
@@ -1216,6 +1414,11 @@ func (store *Store) MarkTerminal(id string, terminal TerminalUpdate) (Record, er
 
 		next.UpdatedAt = time.Now().UTC()
 		normalizeRecord(&next)
+		terminalSeq, err := jobs.NextSequence()
+		if err != nil {
+			return err
+		}
+		next.TerminalSeq = terminalSeq
 		if err := validateRecord(next); err != nil {
 			return err
 		}
@@ -1359,6 +1562,9 @@ func validateRecord(record Record) error {
 	}
 	if record.State.IsTerminal() && record.FinishedAt == nil {
 		return fmt.Errorf("%w: terminal record requires finishedAt", ErrInvalid)
+	}
+	if !record.State.IsTerminal() && record.TerminalSeq != 0 {
+		return fmt.Errorf("%w: non-terminal record cannot have terminalSeq", ErrInvalid)
 	}
 	if record.State == protocol.PublicStateFailed {
 		if !record.FailureClass.Valid() {

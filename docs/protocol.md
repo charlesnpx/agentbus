@@ -376,10 +376,10 @@ thresholds; `0` or omission disables the corresponding event kind. (The
 `ignoreFinished` (boolean, optional) and `cursor` (string, optional) are
 mutually exclusive: setting `ignoreFinished: true` together with a non-empty
 `cursor` returns `invalid_task_spec`. On an initial call with
-`ignoreFinished: true` and no `cursor`, the daemon seeds the cursor's finished
-set with every matching job that is already terminal (`completed`, `failed`,
-`canceled`, or `unknown`) before evaluating events, so those jobs do not emit
-`finished` or `process_gone`.
+`ignoreFinished: true` and no `cursor`, the daemon advances the cursor's
+finished watermark past every job that is already terminal (`completed`,
+`failed`, `canceled`, or `unknown`) before evaluating events, so those jobs do
+not emit `finished` or `process_gone`.
 
 The result shape is:
 
@@ -416,9 +416,10 @@ first matching condition emits one event for that job and suppresses lower
 checks for that job in the same response):
 
 1. `finished`: `state` is `completed`, `failed`, or `canceled`, and the job is
-   not already recorded in the cursor's finished set.
-2. `process_gone`: `state` is `unknown` and the job is not in the cursor's
-   finished set, OR `state` is `running` and `liveness` is `gone`.
+   not already covered by the cursor's finished watermark.
+2. `process_gone`: `state` is `unknown` and the job is not already covered by
+   the cursor's finished watermark, OR `state` is `running` and `liveness` is
+   `gone`.
 3. `quiet`: `quietAfterMs > 0`, `state` is `running`, and elapsed time since
    the latest of `lastActivityAt` (falling back to durable `updatedAt` when no
    live activity timestamp exists) and the job's last quiet-check timestamp in
@@ -432,19 +433,24 @@ checks for that job in the same response):
 
 `cursor` is an opaque stateless token returned on every response (both event
 responses and timeouts) so callers can pass it unchanged to the next `job.wait`
-call. Malformed or unknown-field cursors return `invalid_task_spec`. Across
-calls, the cursor tracks:
+call. Malformed or unknown-field cursors return `invalid_task_spec`. Each
+`cursor` is scoped to a single watch selector; switching filters or adding
+already-finished job IDs to an existing cursor requires starting a fresh wait
+without `--cursor` (or with `--ignore-finished`). Across calls, the cursor
+tracks:
 
-- finished jobs reported via `finished` or terminal `process_gone`
-  (`state: "unknown"`), plus jobs seeded by `ignoreFinished: true`, preventing
-  duplicate terminal notifications (a running job with `liveness: "gone"` is
-  not added to the finished set);
-- jobs that have emitted `first_check` (emitted at most once per job);
+- finished jobs via a monotonic terminal sequence watermark rather than an
+  unbounded job list, covering jobs reported via `finished` or terminal
+  `process_gone` (`state: "unknown"`) as well as jobs skipped by
+  `ignoreFinished: true` (a running job with `liveness: "gone"` is not
+  terminal and is not covered by the watermark);
+- jobs that have emitted `first_check` while running (emitted at most once per
+  job and pruned once the job leaves `running` or no longer exists);
 - jobs that have emitted `queued_too_long` while queued (pruned once the job
   leaves `queued` or no longer exists);
 - per-job timestamps of the last `quiet` event, advancing the quiet baseline so
   `quiet` repeats only after another `quietAfterMs` without newer activity
-  (pruned once the job is terminal or no longer exists).
+  (pruned once the job is no longer `running` or no longer exists).
 
 Error and lifecycle behavior:
 
