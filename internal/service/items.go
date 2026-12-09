@@ -20,6 +20,7 @@ import (
 const (
 	transcriptItemTextCap       = 4 * 1024
 	transcriptItemFileCap       = 16 * 1024 * 1024
+	defaultMessageFlushInterval = 2 * time.Second
 	itemSidecarDiagnosticPrefix = "item sidecar "
 	captureWarningPrefix        = "capture warning: "
 )
@@ -394,18 +395,43 @@ func itemSidecarPath(stdoutPath string) (string, error) {
 // itemAssembler turns the normalized engine event stream into transcript
 // items without giving adapters a second persistence path.
 type itemAssembler struct {
-	run    *activeExecution
-	writer *itemSidecarWriter
+	run           *activeExecution
+	writer        *itemSidecarWriter
+	now           func() time.Time
+	flushInterval time.Duration
 
 	message          strings.Builder
 	messageActive    bool
+	messageStartedAt time.Time
 	messageTruncated bool
-	lastAgentRun     string
-	lastAgentRunOK   bool
+
+	agentRunActive    bool
+	agentRunTruncated bool
+	lastAgentRun      strings.Builder
+	lastAgentRunOK    bool
 }
 
 func newItemAssembler(run *activeExecution, writer *itemSidecarWriter) *itemAssembler {
-	return &itemAssembler{run: run, writer: writer}
+	return &itemAssembler{
+		run:           run,
+		writer:        writer,
+		now:           time.Now,
+		flushInterval: defaultMessageFlushInterval,
+	}
+}
+
+func (assembler *itemAssembler) currentTime() time.Time {
+	if assembler != nil && assembler.now != nil {
+		return assembler.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (assembler *itemAssembler) messageFlushInterval() time.Duration {
+	if assembler != nil && assembler.flushInterval > 0 {
+		return assembler.flushInterval
+	}
+	return defaultMessageFlushInterval
 }
 
 func (assembler *itemAssembler) absorb(event engine.Event, rawText string) {
@@ -423,7 +449,11 @@ func (assembler *itemAssembler) absorb(event engine.Event, rawText string) {
 	}
 	switch event.Type {
 	case engine.EventProgress, engine.EventModelReported:
-		assembler.noteProgress(time.Now().UTC())
+		now := assembler.currentTime()
+		assembler.noteProgress(now)
+		if event.Type == engine.EventProgress {
+			assembler.flushMessageIfDue(now)
+		}
 		return
 	}
 
@@ -460,65 +490,119 @@ func (assembler *itemAssembler) appendAgentText(text string) {
 	if assembler == nil {
 		return
 	}
-	assembler.noteProgress(time.Now().UTC())
-	if !assembler.messageActive {
+	now := assembler.currentTime()
+	assembler.noteProgress(now)
+	if !assembler.agentRunActive {
 		// A new run supersedes any run retained across an intervening event.
-		assembler.lastAgentRun = ""
-		assembler.lastAgentRunOK = false
+		assembler.agentRunActive = true
+		assembler.agentRunTruncated = false
+		assembler.lastAgentRun.Reset()
+		assembler.lastAgentRunOK = true
 	}
-	assembler.messageActive = true
-	if assembler.messageTruncated || len(text) == 0 {
+	if assembler.agentRunTruncated {
 		return
 	}
 	capBytes := transcriptItemTextCap
 	if assembler.writer != nil {
 		capBytes = assembler.writer.textCap
 	}
+	if assembler.messageActive && now.Sub(assembler.messageStartedAt) >= assembler.messageFlushInterval() && len(text) > capBytes-assembler.message.Len() {
+		assembler.flushMessageChunk()
+	}
+	if !assembler.messageActive {
+		assembler.messageActive = true
+		assembler.messageStartedAt = now
+	}
+	if len(text) == 0 {
+		assembler.flushMessageIfDue(now)
+		return
+	}
 	remaining := capBytes - assembler.message.Len()
 	if remaining <= 0 {
 		assembler.messageTruncated = true
+		assembler.agentRunTruncated = true
+		assembler.lastAgentRun.Reset()
+		assembler.lastAgentRunOK = false
+		assembler.flushMessageChunk()
 		return
 	}
 	if len(text) <= remaining {
 		assembler.message.WriteString(text)
+		assembler.recordAgentRunText(text)
+		if assembler.message.Len() >= capBytes || now.Sub(assembler.messageStartedAt) >= assembler.messageFlushInterval() {
+			assembler.flushMessageChunk()
+		}
 		return
 	}
 	truncated, _ := truncateTranscriptText(text, remaining)
 	assembler.message.WriteString(truncated)
 	assembler.messageTruncated = true
+	assembler.agentRunTruncated = true
+	assembler.lastAgentRun.Reset()
+	assembler.lastAgentRunOK = false
+	assembler.flushMessageChunk()
 }
 
-func (assembler *itemAssembler) flushMessage() {
+func (assembler *itemAssembler) recordAgentRunText(text string) {
+	if !assembler.lastAgentRunOK {
+		return
+	}
+	if assembler.lastAgentRun.Len()+len(text) > transcriptItemFileCap {
+		assembler.lastAgentRun.Reset()
+		assembler.lastAgentRunOK = false
+		return
+	}
+	assembler.lastAgentRun.WriteString(text)
+}
+
+func (assembler *itemAssembler) flushMessageIfDue(now time.Time) {
+	if assembler == nil || !assembler.messageActive {
+		return
+	}
+	if now.Sub(assembler.messageStartedAt) >= assembler.messageFlushInterval() {
+		assembler.flushMessageChunk()
+	}
+}
+
+func (assembler *itemAssembler) flushMessageChunk() {
 	if assembler == nil || !assembler.messageActive {
 		return
 	}
 	text := assembler.message.String()
-	assembler.append(transcriptItemMessage, "", text, assembler.messageTruncated)
-	assembler.lastAgentRun = text
-	assembler.lastAgentRunOK = !assembler.messageTruncated
+	truncated := assembler.messageTruncated
+	assembler.append(transcriptItemMessage, "", text, truncated)
+	if truncated {
+		assembler.lastAgentRun.Reset()
+		assembler.lastAgentRunOK = false
+	}
 	assembler.message.Reset()
 	assembler.messageActive = false
+	assembler.messageStartedAt = time.Time{}
 	assembler.messageTruncated = false
+}
+
+func (assembler *itemAssembler) flushMessage() {
+	if assembler == nil {
+		return
+	}
+	assembler.flushMessageChunk()
+	assembler.agentRunActive = false
+	assembler.agentRunTruncated = false
 }
 
 // appendResultMessage ends an agent-text run. Exact byte equality, including
 // trailing whitespace, makes the most recent untruncated run the result item,
-// even if a non-message item already flushed it. Any difference remains a
-// second item so content is never silently discarded. A truncated run cannot
-// establish equality with its full original text, so its result is retained
-// separately.
+// even if a non-message item or streaming flush already wrote it. Any
+// difference remains a second item so content is never silently discarded. A
+// truncated run cannot establish equality with its full original text, so its
+// result is retained separately.
 func (assembler *itemAssembler) appendResultMessage(text string) {
 	if assembler == nil {
 		return
 	}
-	matchesAgentRun := false
-	if assembler.messageActive {
-		matchesAgentRun = !assembler.messageTruncated && assembler.message.String() == text
-	} else {
-		matchesAgentRun = assembler.lastAgentRunOK && assembler.lastAgentRun == text
-	}
+	matchesAgentRun := assembler.lastAgentRunOK && assembler.lastAgentRun.String() == text
 	assembler.flushMessage()
-	assembler.lastAgentRun = ""
+	assembler.lastAgentRun.Reset()
 	assembler.lastAgentRunOK = false
 	if matchesAgentRun {
 		return
