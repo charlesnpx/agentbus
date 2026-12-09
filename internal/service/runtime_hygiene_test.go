@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/charlesnpx/agentbus/engine"
@@ -103,12 +104,37 @@ func TestCompletedSessionRetentionIsSharedByStoreAndService(t *testing.T) {
 	}
 }
 
-func TestCodexJobGetsPrivateHomeWithLinkedAuthFiles(t *testing.T) {
+func TestCodexJobGetsPrivateHomeWithLinkedAuthAndSanitizedConfig(t *testing.T) {
 	authHome := t.TempDir()
-	for _, name := range codexHomeLinkedFiles {
-		if err := os.WriteFile(filepath.Join(authHome, name), []byte(name), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(authHome, "auth.json"), []byte(`{"token":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	operatorConfig := strings.Join([]string{
+		"# Operator Codex config",
+		`model = "anthropic/claude-opus-5-5"`,
+		`model_provider = "custom" # inline comment`,
+		`model_reasoning_effort = "high"`,
+		`approval_policy = "never"`,
+		`model_context_window = 200000`,
+		`developer_instructions = """`,
+		`[not_a_table]`,
+		`model = "keep-inside-multiline"`,
+		`"""`,
+		`"model" = "quoted-strip"`,
+		`model_providers.custom.name = "custom"`,
+		"",
+		"[model_providers.custom]",
+		`base_url = "https://example.invalid/v1"`,
+		`model = "keep-inside-table"`,
+		`model_provider = "keep-inside-table"`,
+		`model_reasoning_effort = "low"`,
+		"",
+		"[features]",
+		"unified_exec = true",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(authHome, "config.toml"), []byte(operatorConfig), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	backend := &executionFakeBackend{name: "codex"}
 	backend.start = func(_ context.Context, opts engine.SessionOpts) (engine.Session, error) {
@@ -123,21 +149,62 @@ func TestCodexJobGetsPrivateHomeWithLinkedAuthFiles(t *testing.T) {
 		if !info.IsDir() || info.Mode().Perm() != 0o700 {
 			t.Fatalf("private Codex home mode/type = %s, want directory 0700", info.Mode())
 		}
-		for _, name := range codexHomeLinkedFiles {
-			path := filepath.Join(home, name)
-			info, err := os.Lstat(path)
-			if err != nil {
-				t.Fatal(err)
+
+		authPath := filepath.Join(home, "auth.json")
+		authInfo, err := os.Lstat(authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authInfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%s mode = %s, want symlink", authPath, authInfo.Mode())
+		}
+		target, err := os.Readlink(authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(authHome, "auth.json"); target != want {
+			t.Fatalf("%s target = %q, want %q", authPath, target, want)
+		}
+
+		configPath := filepath.Join(home, "config.toml")
+		configInfo, err := os.Lstat(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configInfo.Mode()&os.ModeSymlink != 0 || !configInfo.Mode().IsRegular() || configInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %s, want regular file 0600", configPath, configInfo.Mode())
+		}
+		gotBytes, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		for _, forbidden := range []string{
+			`model = "anthropic/claude-opus-5-5"`,
+			`model_provider = "custom"`,
+			`model_reasoning_effort = "high"`,
+			`"model" = "quoted-strip"`,
+		} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("sanitized config.toml still contains %q:\n%s", forbidden, got)
 			}
-			if info.Mode()&os.ModeSymlink == 0 {
-				t.Fatalf("%s mode = %s, want symlink", path, info.Mode())
-			}
-			target, err := os.Readlink(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := filepath.Join(authHome, name); target != want {
-				t.Fatalf("%s target = %q, want %q", path, target, want)
+		}
+		for _, preserved := range []string{
+			"# Operator Codex config",
+			`approval_policy = "never"`,
+			`model_context_window = 200000`,
+			`model = "keep-inside-multiline"`,
+			`model_providers.custom.name = "custom"`,
+			"[model_providers.custom]",
+			`base_url = "https://example.invalid/v1"`,
+			`model = "keep-inside-table"`,
+			`model_provider = "keep-inside-table"`,
+			`model_reasoning_effort = "low"`,
+			"[features]",
+			"unified_exec = true",
+		} {
+			if !strings.Contains(got, preserved) {
+				t.Errorf("sanitized config.toml dropped %q:\n%s", preserved, got)
 			}
 		}
 		return claimedResultSession("private home result"), nil
@@ -145,6 +212,158 @@ func TestCodexJobGetsPrivateHomeWithLinkedAuthFiles(t *testing.T) {
 	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{backend}, CodexAuthHome: authHome})
 	record := runtimeHygieneRecord(t, server, t.TempDir(), "private-home", false)
 	runExecution(t, server, record)
+}
+
+func TestCodexJobWithoutOperatorConfigOmitsConfigFile(t *testing.T) {
+	authHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(authHome, "auth.json"), []byte(`{"token":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &executionFakeBackend{name: "codex"}
+	backend.start = func(_ context.Context, opts engine.SessionOpts) (engine.Session, error) {
+		home := opts.EnvOverlay["CODEX_HOME"]
+		if _, err := os.Lstat(filepath.Join(home, "auth.json")); err != nil {
+			t.Fatalf("auth.json missing: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(home, "config.toml")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("config.toml stat = %v, want absent", err)
+		}
+		return claimedResultSession("no config result"), nil
+	}
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{backend}, CodexAuthHome: authHome})
+	record := runtimeHygieneRecord(t, server, t.TempDir(), "no-config", false)
+	runExecution(t, server, record)
+}
+
+func TestCodexFinalizeCleansTransientBloatOnRetainedHome(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{})
+	layout := codexLayout(server.stateRoot)
+	home, err := createManagedCodexHome(layout, "job_retained_bloat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(home.path, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Essential resume files to preserve.
+	writeFile("config.toml", `approval_policy = "never"`+"\n")
+	writeFile("sessions/2026/rollout.jsonl", `{"event":"turn"}`)
+	writeFile("state_5.sqlite", "sqlite-state")
+	writeFile("thread_history_1.sqlite", "sqlite-history")
+	// Transient bloat entries to remove.
+	writeFile("plugins/github/index.js", "plugin-bytes")
+	writeFile("cache/models.json", "cache-bytes")
+	writeFile("tmp/scratch.txt", "tmp-bytes")
+	writeFile("logs_2.sqlite", "log-db")
+	writeFile("logs_2.sqlite-wal", "log-wal")
+	writeFile("logs_2.sqlite-shm", "log-shm")
+
+	record := jobstore.Record{
+		State:            protocol.PublicStateCompleted,
+		RetainSession:    true,
+		BackendSessionID: "thread-retained-bloat",
+	}
+	cleanup, diagnostics := finalizeManagedCodexHome(home, record, protocol.CleanupClean, nil)
+	if cleanup != protocol.CleanupClean || len(diagnostics) != 0 {
+		t.Fatalf("finalize retained home = cleanup:%q diagnostics:%v", cleanup, diagnostics)
+	}
+	for _, removed := range codexTransientBloatEntries {
+		if _, err := os.Lstat(filepath.Join(home.path, removed)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("transient entry %s still present: %v", removed, err)
+		}
+	}
+	for _, preserved := range []string{"config.toml", "sessions/2026/rollout.jsonl", "state_5.sqlite", "thread_history_1.sqlite"} {
+		if _, err := os.Stat(filepath.Join(home.path, preserved)); err != nil {
+			t.Errorf("essential resume file %s missing: %v", preserved, err)
+		}
+	}
+}
+
+func TestCodexFinalizeBloatDiagnosticIsNonFatal(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{})
+	layout := codexLayout(server.stateRoot)
+	home, err := createManagedCodexHome(layout, "job_retained_symlink_bloat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "keep")
+	if err := os.WriteFile(outsideFile, []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(home.path, "plugins")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home.path, "logs_2.sqlite"), []byte("log-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	record := jobstore.Record{
+		State:            protocol.PublicStateCompleted,
+		RetainSession:    true,
+		BackendSessionID: "thread-retained-symlink",
+	}
+	cleanup, diagnostics := finalizeManagedCodexHome(home, record, protocol.CleanupClean, nil)
+	if cleanup != protocol.CleanupClean || len(diagnostics) == 0 {
+		t.Fatalf("finalize with symlink bloat = cleanup:%q diagnostics:%v, want clean with diagnostic", cleanup, diagnostics)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("symlink target was touched: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home.path, "logs_2.sqlite")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("other transient entry logs_2.sqlite was not cleaned: %v", err)
+	}
+}
+
+func TestLowDiskSpaceRejectsNewSubmitAndAllowsReplay(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "codex"}}})
+	t.Cleanup(func() { server.setStateRootFreeSpaceFn(nil) })
+
+	// Start with sufficient free space so job A is admitted.
+	var availableBytes uint64 = minAdmissionFreeSpaceBytes
+	server.setStateRootFreeSpaceFn(func(string) (uint64, error) {
+		return availableBytes, nil
+	})
+
+	cwd := t.TempDir()
+	firstParams := submissionParams("low-space", "req-existing", "codex", cwd, "first task")
+	firstOutcome := submitForTest(t, server, firstParams)
+	first := submitResultForTest(t, firstOutcome)
+	if first.Deduplicated || first.JobID == "" {
+		t.Fatalf("initial admission at floor boundary = %+v, want admitted new job", first)
+	}
+
+	// Verify warning diagnostic still fires between 64 MiB and 256 MiB while admission remains allowed.
+	if diag := server.stateRootSpaceDiagnostic(); !strings.Contains(diag, "low state-root free space") {
+		t.Fatalf("stateRootSpaceDiagnostic at 64 MiB = %q, want warning diagnostic", diag)
+	}
+
+	// Drop free space below the 64 MiB hard floor.
+	availableBytes = 32 * 1024 * 1024
+	newParams := submissionParams("low-space", "req-new", "codex", cwd, "rejected task")
+	rejected := submitForTest(t, server, newParams)
+	if rejected.err == nil {
+		t.Fatalf("new submission below 64 MiB floor succeeded: %+v", rejected.result)
+	}
+	if rejected.err.Data.Code != protocol.ErrorBackendUnavailable {
+		t.Fatalf("low-space error code = %q, want %q", rejected.err.Data.Code, protocol.ErrorBackendUnavailable)
+	}
+	if !strings.Contains(rejected.err.Message, "33554432") || !strings.Contains(rejected.err.Message, "67108864") {
+		t.Fatalf("low-space error message = %q, want available and required bytes", rejected.err.Message)
+	}
+
+	// Exact idempotent replay of the already-admitted request must still succeed.
+	replay := submitResultForTest(t, submitForTest(t, server, firstParams))
+	if !replay.Deduplicated || replay.JobID != first.JobID {
+		t.Fatalf("deduplicated replay below 64 MiB floor = %+v, want deduplicated %q", replay, first.JobID)
+	}
 }
 
 func TestManagedCodexHomeIsRemovedAfterCleanCompletion(t *testing.T) {

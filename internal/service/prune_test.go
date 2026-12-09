@@ -24,7 +24,7 @@ func TestPruneDryRunApplyEligibilityAndTranscriptMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	completed := newPruneTestJob(t, server, "completed", protocol.PublicStateCompleted, protocol.CleanupClean, false, "")
+	completed := newPruneTestJob(t, server, "completed", protocol.PublicStateCompleted, protocol.CleanupClean, false, "", 10*24*time.Hour)
 	failed := newPruneTestJob(t, server, "failed", protocol.PublicStateFailed, protocol.CleanupClean, false, "")
 	retained := newPruneTestJob(t, server, "retained", protocol.PublicStateCompleted, protocol.CleanupClean, true, "session-retained")
 	resumable := newPruneTestJob(t, server, "resumable", protocol.PublicStateFailed, protocol.CleanupClean, false, "session-resumable")
@@ -223,6 +223,191 @@ func TestPruneWaitsForTerminalExecutionCaptureToRetire(t *testing.T) {
 	stored, err := store.Get(record.JobID)
 	if err != nil || !stored.LogsPruned || stored.Cleanup != protocol.CleanupUncertain {
 		t.Fatalf("retired capture marker = %#v, %v", stored, err)
+	}
+}
+
+func TestPruneCodexCacheSessionsAndAgedResults(t *testing.T) {
+	root := t.TempDir()
+	server := newTestServer(t, root, Config{})
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRel := func(rel, content string) string {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	// 1. Young retained Codex job (1h old): logs/results stay, codex_cache is cleaned, resume files survive.
+	retainedYoung := newPruneTestJob(t, server, "retained-young", protocol.PublicStateCompleted, protocol.CleanupClean, true, "thread-young", time.Hour)
+	writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "plugins", "p.js"), "12345")
+	writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "cache", "c.bin"), "1234")
+	writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "tmp", "t.tmp"), "123")
+	writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "logs_2.sqlite"), "123456")
+	writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "logs_2.sqlite-wal"), "12")
+	writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "logs_2.sqlite-shm"), "1")
+	keptSessionFile := writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "sessions", "rollout.jsonl"), "keep-session")
+	keptStateFile := writeRel(filepath.Join("sessions", "codex", retainedYoung.JobID, "state_5.sqlite"), "keep-state")
+
+	// 2. Retained Codex job with an active/queued resuming descendant: lineage-protected (untouched).
+	lineageRoot := newPruneTestJob(t, server, "lineage-root", protocol.PublicStateCompleted, protocol.CleanupClean, true, "thread-lineage", 40*24*time.Hour)
+	lineageChildSpec, err := json.Marshal(protocol.TaskSpec{
+		Backend:     "codex",
+		CWD:         lineageRoot.CWD,
+		Prompt:      "continue",
+		Intent:      engine.IntentEdit,
+		ResumeJobID: lineageRoot.JobID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.SubmitTx(jobstore.RequestKey{WorkspaceKey: lineageRoot.WorkspaceKey, RequestID: "lineage-child"}, lineageChildSpec, func(id string) (jobstore.Record, error) {
+		return jobstore.Record{
+			JobID:        id,
+			WorkspaceKey: lineageRoot.WorkspaceKey,
+			RequestID:    "lineage-child",
+			Backend:      "codex",
+			CWD:          lineageRoot.CWD,
+			Intent:       engine.IntentEdit,
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	protectedCacheFile := writeRel(filepath.Join("sessions", "codex", lineageRoot.JobID, "cache", "active.bin"), "in-use")
+
+	// 3. Unretained completed job past 7d with leftover Codex home: whole codex_session removed; result (10d) preserved.
+	unretained := newPruneTestJob(t, server, "unretained", protocol.PublicStateCompleted, protocol.CleanupClean, false, "", 10*24*time.Hour)
+	writeRel(filepath.Join("sessions", "codex", unretained.JobID, "state_5.sqlite"), "stale-home")
+	recentResult := writeRel(filepath.Join("artifacts", "results", unretained.JobID+".txt"), "recent-result")
+
+	// 4. Discarded retained job past 7d with leftover Codex home and aged >30d result: both removed.
+	discarded := newPruneTestJob(t, server, "discarded", protocol.PublicStateCompleted, protocol.CleanupClean, true, "thread-discarded", 40*24*time.Hour)
+	if _, err := store.DiscardSession(discarded.JobID); err != nil {
+		t.Fatal(err)
+	}
+	writeRel(filepath.Join("sessions", "codex", discarded.JobID, "sessions", "old.jsonl"), "discarded-home")
+	agedResult := writeRel(filepath.Join("artifacts", "results", discarded.JobID+".txt"), "aged-result-bytes")
+
+	// 5. CleanupUncertain old job with Codex home: home untouched, >30d result removed.
+	uncertain := newPruneTestJob(t, server, "uncertain-home", protocol.PublicStateCompleted, protocol.CleanupUncertain, false, "", 40*24*time.Hour)
+	uncertainHomeFile := writeRel(filepath.Join("sessions", "codex", uncertain.JobID, "cache", "uncertain.bin"), "keep-uncertain")
+	uncertainAgedResult := writeRel(filepath.Join("artifacts", "results", uncertain.JobID+".txt"), "uncertain-aged-res")
+
+	// 6. Aged orphaned Codex home (no job record in store) and young orphaned Codex home.
+	agedOrphanDir := filepath.Join(root, "sessions", "codex", "job_orphan_aged")
+	writeRel(filepath.Join("sessions", "codex", "job_orphan_aged", "state_5.sqlite"), "orphan-old")
+	oldTime := time.Now().UTC().Add(-40 * 24 * time.Hour)
+	if err := os.Chtimes(agedOrphanDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	youngOrphanFile := writeRel(filepath.Join("sessions", "codex", "job_orphan_young", "state_5.sqlite"), "orphan-new")
+
+	// Dry-run check.
+	dryRun, err := server.pruneArtifacts(store, true, defaultSuccessfulPruneAge, defaultFailedPruneAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kindCounts := make(map[string]int)
+	for _, item := range dryRun.WouldRemove {
+		kindCounts[item.Kind]++
+	}
+	if kindCounts["codex_cache"] != 6 || kindCounts["codex_session"] != 3 || kindCounts["result"] != 2 {
+		t.Fatalf("dry-run kinds = %+v (items=%+v), want codex_cache=6 codex_session=3 result=2", kindCounts, dryRun.WouldRemove)
+	}
+	// Expected bytes:
+	// codex_cache: 5+4+3+6+2+1 = 21
+	// codex_session: len("stale-home")(10) + len("discarded-home")(14) + len("orphan-old")(10) = 34
+	// result: len("aged-result-bytes")(17) + len("uncertain-aged-res")(18) = 35
+	// total = 90
+	if dryRun.WouldRemoveBytes != 90 || dryRun.RemovedCount != 0 {
+		t.Fatalf("dry-run bytes=%d removed=%d, want 90 and 0", dryRun.WouldRemoveBytes, dryRun.RemovedCount)
+	}
+
+	// Apply check.
+	applied, err := server.pruneArtifacts(store, false, defaultSuccessfulPruneAge, defaultFailedPruneAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appliedKinds := make(map[string]int)
+	for _, item := range applied.Removed {
+		appliedKinds[item.Kind]++
+	}
+	if appliedKinds["codex_cache"] != 6 || appliedKinds["codex_session"] != 3 || appliedKinds["result"] != 2 || applied.RemovedBytes != 90 {
+		t.Fatalf("apply kinds = %+v bytes=%d (items=%+v), want codex_cache=6 codex_session=3 result=2 bytes=90", appliedKinds, applied.RemovedBytes, applied.Removed)
+	}
+
+	// Verify removed paths are gone.
+	for _, gone := range []string{
+		filepath.Join(root, "sessions", "codex", retainedYoung.JobID, "plugins"),
+		filepath.Join(root, "sessions", "codex", retainedYoung.JobID, "cache"),
+		filepath.Join(root, "sessions", "codex", retainedYoung.JobID, "tmp"),
+		filepath.Join(root, "sessions", "codex", retainedYoung.JobID, "logs_2.sqlite"),
+		filepath.Join(root, "sessions", "codex", retainedYoung.JobID, "logs_2.sqlite-wal"),
+		filepath.Join(root, "sessions", "codex", retainedYoung.JobID, "logs_2.sqlite-shm"),
+		filepath.Join(root, "sessions", "codex", unretained.JobID),
+		filepath.Join(root, "sessions", "codex", discarded.JobID),
+		agedOrphanDir,
+		agedResult,
+		uncertainAgedResult,
+	} {
+		if _, err := os.Lstat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s to be pruned, stat err = %v", gone, err)
+		}
+	}
+
+	// Verify preserved paths remain intact.
+	for _, kept := range []string{
+		keptSessionFile,
+		keptStateFile,
+		protectedCacheFile,
+		recentResult,
+		uncertainHomeFile,
+		youngOrphanFile,
+	} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("expected %s to be preserved, stat err = %v", kept, err)
+		}
+	}
+}
+
+func TestPruneSkipsSymlinkReplacedCodexHome(t *testing.T) {
+	root := t.TempDir()
+	server := newTestServer(t, root, Config{})
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unretained := newPruneTestJob(t, server, "symlink-home", protocol.PublicStateCompleted, protocol.CleanupClean, false, "", 40*24*time.Hour)
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexRoot := filepath.Join(root, "sessions", "codex")
+	if err := os.MkdirAll(codexRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(codexRoot, unretained.JobID)); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, err := server.pruneArtifacts(store, false, defaultSuccessfulPruneAge, defaultFailedPruneAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.RemovedCount != 0 || applied.SkippedCount == 0 {
+		t.Fatalf("symlink codex home prune = %+v, want skip and no removal", applied)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("symlink target was deleted: %v", err)
 	}
 }
 
