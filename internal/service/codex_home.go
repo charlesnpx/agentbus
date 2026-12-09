@@ -743,18 +743,20 @@ func verifyManagedCodexHomeIdentity(home *managedCodexHome) error {
 }
 
 func removeManagedCodexHomeContents(directoryFD int) error {
-	copyFD, err := unix.Dup(directoryFD)
+	readFD, err := unix.Openat(directoryFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		return err
 	}
-	if _, err := unix.Seek(copyFD, 0, 0); err != nil {
-		_ = unix.Close(copyFD)
-		return err
-	}
-	directory := os.NewFile(uintptr(copyFD), "managed Codex home")
+	directory := os.NewFile(uintptr(readFD), "managed Codex home")
 	entries, readErr := directory.ReadDir(-1)
 	closeErr := directory.Close()
 	if readErr != nil {
+		if errors.Is(readErr, unix.ENOENT) {
+			return nil
+		}
 		return readErr
 	}
 	if closeErr != nil {
