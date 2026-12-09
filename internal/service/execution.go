@@ -21,7 +21,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const lowStateRootSpaceThresholdBytes uint64 = 256 * 1024 * 1024
+const (
+	lowStateRootSpaceThresholdBytes uint64 = 256 * 1024 * 1024
+	minAdmissionFreeSpaceBytes      uint64 = 64 * 1024 * 1024
+)
 
 // activeExecution is deliberately small. The retained adapter and
 // command.DirectCommandRunner own process-group creation, TERM, bounded wait,
@@ -775,7 +778,7 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		s.recordExecutionFailure(store, record, protocol.CleanupClean, protocol.FailureClassInternal, fmt.Errorf("resolve resume target: %w", err), nil)
 		return
 	}
-	if diagnostic := stateRootSpaceDiagnostic(s.stateRoot); diagnostic != "" {
+	if diagnostic := s.stateRootSpaceDiagnostic(); diagnostic != "" {
 		if updated, appendErr := store.AppendDiagnostic(record.JobID, diagnostic); appendErr != nil {
 			log.Printf("agentbus service: job %s cannot record state-root space diagnostic: %v", record.JobID, appendErr)
 		} else {
@@ -1619,23 +1622,84 @@ func appendRecordDiagnostics(recordDiagnostics, additional []string) []string {
 	return append(result, additional...)
 }
 
-func stateRootSpaceDiagnostic(root string) string {
-	var stats unix.Statfs_t
-	if err := unix.Statfs(root, &stats); err != nil {
+type insufficientDiskSpaceError struct {
+	available uint64
+	required  uint64
+}
+
+func (err *insufficientDiskSpaceError) Error() string {
+	return fmt.Sprintf("insufficient state-root free space: %d bytes available, minimum required is %d bytes", err.available, err.required)
+}
+
+var (
+	stateRootFreeSpaceFnMu sync.RWMutex
+	stateRootFreeSpaceFns  = make(map[*Server]func(string) (uint64, error))
+)
+
+func (s *Server) setStateRootFreeSpaceFn(fn func(string) (uint64, error)) {
+	if s == nil {
+		return
+	}
+	stateRootFreeSpaceFnMu.Lock()
+	defer stateRootFreeSpaceFnMu.Unlock()
+	if fn == nil {
+		delete(stateRootFreeSpaceFns, s)
+		return
+	}
+	stateRootFreeSpaceFns[s] = fn
+}
+
+func (s *Server) stateRootAvailableBytes() (uint64, error) {
+	if s == nil {
+		return 0, errors.New("nil service server")
+	}
+	stateRootFreeSpaceFnMu.RLock()
+	fn := stateRootFreeSpaceFns[s]
+	stateRootFreeSpaceFnMu.RUnlock()
+	if fn != nil {
+		return fn(s.stateRoot)
+	}
+	return statfsAvailableBytes(s.stateRoot)
+}
+
+func (s *Server) checkAdmissionFreeSpace() error {
+	available, err := s.stateRootAvailableBytes()
+	if err != nil {
+		return nil
+	}
+	if available < minAdmissionFreeSpaceBytes {
+		return &insufficientDiskSpaceError{
+			available: available,
+			required:  minAdmissionFreeSpaceBytes,
+		}
+	}
+	return nil
+}
+
+func (s *Server) stateRootSpaceDiagnostic() string {
+	available, err := s.stateRootAvailableBytes()
+	if err != nil {
 		return ""
-	}
-	if stats.Bavail <= 0 || stats.Bsize <= 0 {
-		return fmt.Sprintf("low state-root free space: less than %d bytes available; warning threshold is %d bytes", uint64(0), lowStateRootSpaceThresholdBytes)
-	}
-	blocks, blockSize := uint64(stats.Bavail), uint64(stats.Bsize)
-	available := ^uint64(0)
-	if blocks <= math.MaxUint64/blockSize {
-		available = blocks * blockSize
 	}
 	if available >= lowStateRootSpaceThresholdBytes {
 		return ""
 	}
 	return fmt.Sprintf("low state-root free space: %d bytes available; warning threshold is %d bytes", available, lowStateRootSpaceThresholdBytes)
+}
+
+func statfsAvailableBytes(root string) (uint64, error) {
+	var stats unix.Statfs_t
+	if err := unix.Statfs(root, &stats); err != nil {
+		return 0, err
+	}
+	if stats.Bavail <= 0 || stats.Bsize <= 0 {
+		return 0, nil
+	}
+	blocks, blockSize := uint64(stats.Bavail), uint64(stats.Bsize)
+	if blocks > math.MaxUint64/blockSize {
+		return math.MaxUint64, nil
+	}
+	return blocks * blockSize, nil
 }
 
 func executionFailureReason(err error) string {
