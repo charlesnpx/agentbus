@@ -856,6 +856,7 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		return
 	}
 	record = started
+	s.notifyWaiters()
 	if run.cancellationRequested() {
 		return
 	}
@@ -1286,7 +1287,11 @@ func collectTurn(s *Server, ctx context.Context, run *activeExecution, events <-
 				outcome.text = attemptFinalText(hasResult, result, assistant.String())
 				return outcome
 			}
+			prevActivity := run.itemActivity().LastActivityAt
 			absorbTurnEvent(run, &outcome, &assistant, &result, &hasResult, items, event)
+			if !run.itemActivity().LastActivityAt.Equal(prevActivity) {
+				s.notifyWaiters()
+			}
 		}
 	}
 }
@@ -1300,7 +1305,11 @@ func drainTurnEvents(s *Server, run *activeExecution, events <-chan engine.Event
 			if !ok {
 				return true
 			}
+			prevActivity := run.itemActivity().LastActivityAt
 			absorbTurnEvent(run, outcome, assistant, result, hasResult, items, event)
+			if !run.itemActivity().LastActivityAt.Equal(prevActivity) {
+				s.notifyWaiters()
+			}
 		case <-timer.C:
 			return false
 		}
@@ -1565,6 +1574,7 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 				}
 			}
 		}
+		s.notifyWaiters()
 		return
 	}
 	if errors.Is(err, jobstore.ErrTerminal) {
@@ -1592,6 +1602,7 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 			if home != nil {
 				home.close()
 			}
+			s.notifyWaiters()
 			return
 		} else if !errors.Is(failureErr, jobstore.ErrTerminal) {
 			err = errors.Join(err, fmt.Errorf("persist storage failure terminal record: %w", failureErr))

@@ -256,6 +256,62 @@ func TestWireGoldenJSONRoundTrip(t *testing.T) {
 			want:  `{"jobs":[` + summaryJSON + `]}`,
 		},
 		{
+			name: "JobWaitParams",
+			value: JobWaitParams{
+				JobIDs:            []string{"job-1", "job-2"},
+				WorkspaceKey:      "workspace-1",
+				Tags:              tags,
+				Cursor:            "cursor-1",
+				IgnoreFinished:    true,
+				TimeoutMS:         180000,
+				QuietAfterMS:      60000,
+				QueuedAfterMS:     300000,
+				FirstCheckAfterMS: 30000,
+			},
+			new:  func() any { return new(JobWaitParams) },
+			want: `{"jobIds":["job-1","job-2"],"workspaceKey":"workspace-1","tags":{"team":"core"},"cursor":"cursor-1","ignoreFinished":true,"timeoutMs":180000,"quietAfterMs":60000,"queuedAfterMs":300000,"firstCheckAfterMs":30000}`,
+		},
+		{
+			name: "WaitEventWire",
+			value: WaitEventWire{
+				Event:          WaitEventQuiet,
+				JobID:          "job-1",
+				Backend:        "codex",
+				State:          PublicStateRunning,
+				Liveness:       LivenessAlive,
+				Tags:           tags,
+				QueuedAt:       createdAt,
+				StartedAt:      &startedAt,
+				LastActivityAt: &lastActivityAt,
+				FinishedAt:     &finishedAt,
+			},
+			new:  func() any { return new(WaitEventWire) },
+			want: `{"event":"quiet","jobId":"job-1","backend":"codex","state":"running","liveness":"alive","tags":{"team":"core"},"queuedAt":"2025-01-02T03:04:05Z","startedAt":"2025-01-02T03:05:05Z","lastActivityAt":"2025-01-02T03:07:07Z","finishedAt":"2025-01-02T03:06:05Z"}`,
+		},
+		{
+			name: "JobWaitResult",
+			value: JobWaitResult{
+				Events: []WaitEventWire{{
+					Event:      WaitEventFinished,
+					JobID:      "job-1",
+					Backend:    "codex",
+					State:      PublicStateCompleted,
+					QueuedAt:   createdAt,
+					FinishedAt: &finishedAt,
+				}},
+				Cursor:   "e30",
+				TimedOut: false,
+			},
+			new:  func() any { return new(JobWaitResult) },
+			want: `{"events":[{"event":"finished","jobId":"job-1","backend":"codex","state":"completed","queuedAt":"2025-01-02T03:04:05Z","finishedAt":"2025-01-02T03:06:05Z"}],"cursor":"e30","timedOut":false}`,
+		},
+		{
+			name:  "JobWaitResult timed out",
+			value: JobWaitResult{Events: []WaitEventWire{}, Cursor: "e30", TimedOut: true},
+			new:   func() any { return new(JobWaitResult) },
+			want:  `{"events":[],"cursor":"e30","timedOut":true}`,
+		},
+		{
 			name:  "JobTranscriptParams",
 			value: transcriptParams,
 			new:   func() any { return new(JobTranscriptParams) },
@@ -407,6 +463,25 @@ func TestWireEnumMethods(t *testing.T) {
 		for _, test := range tests {
 			if got := test.cleanup.Valid(); got != test.want {
 				t.Errorf("%q Valid() = %t, want %t", test.cleanup, got, test.want)
+			}
+		}
+	})
+
+	t.Run("WaitEventKind.Valid", func(t *testing.T) {
+		tests := []struct {
+			kind WaitEventKind
+			want bool
+		}{
+			{WaitEventFinished, true},
+			{WaitEventProcessGone, true},
+			{WaitEventQuiet, true},
+			{WaitEventQueuedTooLong, true},
+			{WaitEventFirstCheck, true},
+			{WaitEventKind("invalid"), false},
+		}
+		for _, test := range tests {
+			if got := test.kind.Valid(); got != test.want {
+				t.Errorf("%q Valid() = %t, want %t", test.kind, got, test.want)
 			}
 		}
 	})

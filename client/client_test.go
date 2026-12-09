@@ -1569,3 +1569,151 @@ func clientRepoRootFromCaller(t *testing.T) string {
 	}
 	return filepath.Clean(filepath.Join(filepath.Dir(file), ".."))
 }
+
+func TestClientJobWaitRoundTripAndTimeout(t *testing.T) {
+	client, err := newClient(Options{StateRoot: t.TempDir(), DisableAutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	client.conn = clientConn
+	client.reader = bufio.NewReader(clientConn)
+	go client.readLoop(clientConn, client.reader)
+	defer client.Close()
+
+	served := make(chan error, 1)
+	go func() {
+		defer serverConn.Close()
+		dec := json.NewDecoder(serverConn)
+		enc := json.NewEncoder(serverConn)
+
+		// First call: delayed event response
+		var req1 protocol.Request
+		if err := dec.Decode(&req1); err != nil {
+			served <- err
+			return
+		}
+		if req1.Method != protocol.MethodJobWait {
+			served <- fmt.Errorf("method = %q, want %q", req1.Method, protocol.MethodJobWait)
+			return
+		}
+		var params1 JobWaitParams
+		if err := json.Unmarshal(req1.Params, &params1); err != nil {
+			served <- err
+			return
+		}
+		if len(params1.JobIDs) != 1 || params1.JobIDs[0] != "job-1" || params1.TimeoutMS != 500 || params1.QuietAfterMS != 200 {
+			served <- fmt.Errorf("unexpected params1: %+v", params1)
+			return
+		}
+		time.Sleep(80 * time.Millisecond)
+		now := time.Date(2026, time.December, 9, 12, 0, 0, 0, time.UTC)
+		if err := enc.Encode(protocol.Response{
+			JSONRPC: "2.0",
+			ID:      req1.ID,
+			Result: JobWaitResult{
+				Events: []WaitEventWire{{
+					Event:    WaitEventFinished,
+					JobID:    "job-1",
+					Backend:  "codex",
+					State:    protocol.PublicStateCompleted,
+					QueuedAt: now,
+				}},
+				Cursor:   "cur-1",
+				TimedOut: false,
+			},
+		}); err != nil {
+			served <- err
+			return
+		}
+
+		// Second call: timed-out response
+		var req2 protocol.Request
+		if err := dec.Decode(&req2); err != nil {
+			served <- err
+			return
+		}
+		var params2 JobWaitParams
+		if err := json.Unmarshal(req2.Params, &params2); err != nil {
+			served <- err
+			return
+		}
+		if params2.Cursor != "cur-1" {
+			served <- fmt.Errorf("params2.Cursor = %q, want cur-1", params2.Cursor)
+			return
+		}
+		served <- enc.Encode(protocol.Response{
+			JSONRPC: "2.0",
+			ID:      req2.ID,
+			Result: JobWaitResult{
+				Events:   []WaitEventWire{},
+				Cursor:   "cur-1",
+				TimedOut: true,
+			},
+		})
+	}()
+
+	res1, err := client.JobWait(context.Background(), JobWaitParams{
+		JobIDs:       []string{"job-1"},
+		TimeoutMS:    500,
+		QuietAfterMS: 200,
+	})
+	if err != nil {
+		t.Fatalf("JobWait 1 error = %v", err)
+	}
+	if res1.TimedOut || res1.Cursor != "cur-1" || len(res1.Events) != 1 || res1.Events[0].Event != WaitEventFinished {
+		t.Fatalf("JobWait 1 result = %+v", res1)
+	}
+
+	res2, err := client.JobWait(context.Background(), JobWaitParams{
+		JobIDs:    []string{"job-1"},
+		Cursor:    res1.Cursor,
+		TimeoutMS: 500,
+	})
+	if err != nil {
+		t.Fatalf("JobWait 2 error = %v", err)
+	}
+	if !res2.TimedOut || res2.Cursor != "cur-1" || len(res2.Events) != 0 {
+		t.Fatalf("JobWait 2 result = %+v", res2)
+	}
+
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClientJobWaitCancelClosesConnection(t *testing.T) {
+	client, err := newClient(Options{StateRoot: t.TempDir(), DisableAutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	client.conn = clientConn
+	client.reader = bufio.NewReader(clientConn)
+	go client.readLoop(clientConn, client.reader)
+	defer client.Close()
+
+	eofSeen := make(chan struct{})
+	go func() {
+		defer serverConn.Close()
+		reader := bufio.NewReader(serverConn)
+		if _, err := reader.ReadBytes('\n'); err != nil {
+			return
+		}
+		// Block reading until client drops the connection on cancel.
+		_, _ = reader.ReadByte()
+		close(eofSeen)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = client.JobWait(ctx, JobWaitParams{JobIDs: []string{"job-1"}, TimeoutMS: 60000})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("JobWait error = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-eofSeen:
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe EOF after JobWait context canceled")
+	}
+}

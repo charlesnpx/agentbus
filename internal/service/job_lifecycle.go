@@ -268,6 +268,7 @@ func (s *Server) handleJobCancel(raw json.RawMessage) requestOutcome {
 		}
 	}
 
+	s.notifyWaiters()
 	return requestOutcome{result: protocol.JobCancelResult{JobID: terminal.JobID, State: projectedState(terminal)}}
 }
 
@@ -325,6 +326,7 @@ func (s *Server) cancelQueuedJob(store *jobstore.Store, record jobstore.Record) 
 
 	s.dispatchQueuedLocked()
 	s.executionMu.Unlock()
+	s.notifyWaiters()
 	return requestOutcome{result: protocol.JobCancelResult{JobID: terminal.JobID, State: projectedState(terminal)}}, true
 }
 

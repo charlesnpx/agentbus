@@ -170,6 +170,7 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 	// enqueueing it again would be the second launch the ordering forbids.
 	if !deduplicated {
 		s.enqueueQueuedJob(record, executionBackend)
+		s.notifyWaiters()
 	}
 	result := jobSubmitResult(record, deduplicated, timeout)
 	if record.State == protocol.PublicStateQueued {

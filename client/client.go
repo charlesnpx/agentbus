@@ -27,7 +27,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const defaultStartTimeout = 10 * time.Second
+const (
+	defaultStartTimeout   = 10 * time.Second
+	waitRPCDeadlineMargin = 30 * time.Second
+)
 
 var (
 	autostartUserCacheDir = os.UserCacheDir
@@ -968,6 +971,36 @@ func (c *Client) JobList(ctx context.Context, params JobListParams) (JobListResu
 	var out JobListResult
 	err := c.do(ctx, protocol.MethodJobList, params, &out)
 	return out, err
+}
+
+// JobWait blocks until one or more matching jobs emit a wait event or TimeoutMS elapses.
+func (c *Client) JobWait(ctx context.Context, params JobWaitParams) (JobWaitResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && params.TimeoutMS > 0 {
+		callCtx, cancel = context.WithTimeout(ctx, time.Duration(params.TimeoutMS)*time.Millisecond+waitRPCDeadlineMargin)
+		defer cancel()
+	}
+	var out JobWaitResult
+	err := c.do(callCtx, protocol.MethodJobWait, params, &out)
+	if err != nil && callCtx.Err() != nil {
+		c.dropConnection()
+	}
+	return out, err
+}
+
+func (c *Client) dropConnection() {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.reader = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 // JobTranscript returns the captured transcript digest and selected items for

@@ -71,6 +71,7 @@ type protocolClient interface {
 	BackendInspect(context.Context, agentclient.BackendInspectParams) (agentclient.BackendInspectResult, error)
 	JobGet(context.Context, agentclient.JobGetParams) (agentclient.JobGetResult, error)
 	JobList(context.Context, agentclient.JobListParams) (agentclient.JobListResult, error)
+	JobWait(context.Context, agentclient.JobWaitParams) (agentclient.JobWaitResult, error)
 	JobTranscript(context.Context, agentclient.JobTranscriptParams) (agentclient.JobTranscriptResult, error)
 	JobCancel(context.Context, agentclient.JobCancelParams) (agentclient.JobCancelResult, error)
 	ArtifactsPrune(context.Context, agentclient.ArtifactsPruneParams) (agentclient.ArtifactsPruneResult, error)
@@ -146,7 +147,7 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 		}
 	}
 	switch args[0] {
-	case "version":
+	case "version", "--version", "-V":
 		return a.runVersion(args[1:], out, errOut)
 	case "backends":
 		return a.runBackends(ctx, args[1:], out, errOut)
@@ -154,6 +155,8 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 		return a.runServe(ctx, args[1:], errOut)
 	case "status":
 		return a.runStatus(ctx, args[1:], out, errOut)
+	case "wait":
+		return a.runWait(ctx, args[1:], out, errOut)
 	case "transcript":
 		return a.runTranscript(ctx, args[1:], out, errOut)
 	case "result":
@@ -173,7 +176,7 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 
 func knownCommand(command string) bool {
 	switch command {
-	case "version", "backends", "serve", "status", "transcript", "result", "cancel", "prune", "steer", "session":
+	case "version", "backends", "serve", "status", "wait", "transcript", "result", "cancel", "prune", "steer", "session":
 		return true
 	default:
 		return false
@@ -200,6 +203,9 @@ func printCommandHelp(out io.Writer, command string) {
 		fmt.Fprintln(out, "Automatic diagnostic retention runs after readiness and every 24h; --prune-interval 0 disables it.")
 	case "status":
 		fmt.Fprintln(out, "Usage: agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]")
+	case "wait":
+		fmt.Fprintln(out, "Usage: agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]")
+		fmt.Fprintln(out, "Blocks until a matching job event occurs or --timeout expires. Exits 0 on events or normal timeout.")
 	case "transcript":
 		fmt.Fprintln(out, "Usage: agentbus transcript <job-id> [--follow] [--kind <kind>]... [--since <rfc3339>] [--since-ordinal <n>] [--last <n>] [--limit <n>] [--json]")
 	case "result":
@@ -573,6 +579,148 @@ func (a *app) statusListParams(workspaceKey string, tagValues, stateValues []str
 		return agentclient.JobListParams{}, err
 	}
 	return agentclient.JobListParams{WorkspaceKey: workspaceKey, Tags: tags, States: states}, nil
+}
+
+func (a *app) runWait(ctx context.Context, args []string, out, errOut io.Writer) int {
+	fs := newCommandFlagSet("wait", errOut)
+	jsonOut := fs.Bool("json", false, "emit the job.wait response")
+	workspaceKey := fs.String("workspace-key", "", "watch jobs with this submitter workspace key")
+	var tagValues []string
+	fs.Func("tag", "watch jobs matching key=value (repeatable)", func(value string) error {
+		tagValues = append(tagValues, value)
+		return nil
+	})
+	cursor := fs.String("cursor", "", "stateless cursor token from a prior wait")
+	ignoreFinished := fs.Bool("ignore-finished", false, "seed cursor with currently terminal jobs before waiting")
+	timeoutValue := fs.String("timeout", "3m", "maximum wait duration (default 3m, max 4h)")
+	quietAfterValue := fs.String("quiet-after", "3m", "emit quiet after this duration without activity (0s disables)")
+	queuedAfterValue := fs.String("queued-after", "5m", "emit queued_too_long after this duration queued (0s disables)")
+	firstCheckAfterValue := fs.String("first-check-after", "0s", "emit first_check once after running for this duration (0s disables)")
+
+	jobIDs, code, ok := parseMultiJobFlags(fs, args)
+	if !ok {
+		return code
+	}
+	for _, id := range jobIDs {
+		if strings.TrimSpace(id) == "" {
+			return usageError(errOut, "job IDs must not be empty")
+		}
+	}
+	tags, err := parseTagFilters(tagValues)
+	if err != nil {
+		return usageError(errOut, "%v", err)
+	}
+	hasJobIDs := len(jobIDs) > 0
+	hasFilter := *workspaceKey != "" || len(tags) > 0
+	if !hasJobIDs && !hasFilter {
+		return usageError(errOut, "wait requires at least one job ID, --workspace-key, or --tag")
+	}
+	if hasJobIDs && hasFilter {
+		return usageError(errOut, "job IDs cannot be combined with --workspace-key or --tag")
+	}
+	if *ignoreFinished && *cursor != "" {
+		return usageError(errOut, "--ignore-finished cannot be combined with --cursor")
+	}
+	timeout, err := parseWaitFlagDuration("--timeout", *timeoutValue, false)
+	if err != nil {
+		return usageError(errOut, "%v", err)
+	}
+	if timeout > protocol.MaxTimeout {
+		return usageError(errOut, "--timeout must not exceed %s", protocol.MaxTimeout)
+	}
+	quietAfter, err := parseWaitFlagDuration("--quiet-after", *quietAfterValue, true)
+	if err != nil {
+		return usageError(errOut, "%v", err)
+	}
+	queuedAfter, err := parseWaitFlagDuration("--queued-after", *queuedAfterValue, true)
+	if err != nil {
+		return usageError(errOut, "%v", err)
+	}
+	firstCheckAfter, err := parseWaitFlagDuration("--first-check-after", *firstCheckAfterValue, true)
+	if err != nil {
+		return usageError(errOut, "%v", err)
+	}
+
+	params := agentclient.JobWaitParams{
+		JobIDs:            jobIDs,
+		WorkspaceKey:      *workspaceKey,
+		Tags:              tags,
+		Cursor:            *cursor,
+		IgnoreFinished:    *ignoreFinished,
+		TimeoutMS:         timeout.Milliseconds(),
+		QuietAfterMS:      quietAfter.Milliseconds(),
+		QueuedAfterMS:     queuedAfter.Milliseconds(),
+		FirstCheckAfterMS: firstCheckAfter.Milliseconds(),
+	}
+
+	client, err := a.connectProtocolClient(ctx, errOut)
+	if err != nil {
+		return protocolCommandError(errOut, "wait", err)
+	}
+	defer client.Close()
+
+	result, err := client.JobWait(ctx, params)
+	if err != nil {
+		return protocolCommandError(errOut, "wait", err)
+	}
+	if result.Events == nil {
+		result.Events = []agentclient.WaitEventWire{}
+	}
+	if *jsonOut {
+		return writeOrError(out, errOut, result)
+	}
+	if result.TimedOut || len(result.Events) == 0 {
+		fmt.Fprintln(out, "no event")
+		fmt.Fprintf(out, "cursor=%s\n", result.Cursor)
+		return cliExitSuccess
+	}
+	for _, ev := range result.Events {
+		fmt.Fprintf(out, "%s %s state=%s", ev.Event, ev.JobID, ev.State)
+		if ev.Liveness != "" {
+			fmt.Fprintf(out, " liveness=%s", ev.Liveness)
+		}
+		if len(ev.Tags) > 0 {
+			fmt.Fprintf(out, " tags=%s", formatTags(ev.Tags))
+		}
+		fmt.Fprintln(out)
+	}
+	fmt.Fprintf(out, "cursor=%s\n", result.Cursor)
+	return cliExitSuccess
+}
+
+func parseWaitFlagDuration(flagName, value string, allowZero bool) (time.Duration, error) {
+	if allowZero && strings.TrimSpace(value) == "0" {
+		return 0, nil
+	}
+	if _, err := strconv.ParseFloat(value, 64); err == nil && strings.TrimSpace(value) == value && value != "" {
+		unitful := value + "s"
+		parsed, parseErr := time.ParseDuration(unitful)
+		if parseErr == nil {
+			alternate := parsed.String()
+			if parsed%time.Minute == 0 {
+				alternate = fmt.Sprintf("%dm", parsed/time.Minute)
+			}
+			return 0, fmt.Errorf("%s: %s is ambiguous; use %s or %s", flagName, value, unitful, alternate)
+		}
+		return 0, fmt.Errorf("%s: %s is ambiguous; include a unit, for example 180s or 3m", flagName, value)
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s requires a duration with an explicit unit: %w", flagName, err)
+	}
+	if allowZero {
+		if duration < 0 {
+			return 0, fmt.Errorf("%s must not be negative", flagName)
+		}
+		if duration > 0 && duration < time.Millisecond {
+			return 0, fmt.Errorf("%s must be 0 or at least 1ms", flagName)
+		}
+		return duration, nil
+	}
+	if duration < time.Millisecond {
+		return 0, fmt.Errorf("%s must be at least 1ms", flagName)
+	}
+	return duration, nil
 }
 
 func (a *app) runTranscript(ctx context.Context, args []string, out, errOut io.Writer) int {
@@ -1599,6 +1747,35 @@ func parseJobFlags(fs *flag.FlagSet, args []string, required bool) (string, int,
 	return "", 0, true
 }
 
+// parseMultiJobFlags permits options on either side of zero or more positional job IDs.
+func parseMultiJobFlags(fs *flag.FlagSet, args []string) ([]string, int, bool) {
+	flags := make([]string, 0, len(args))
+	positions := make([]string, 0)
+	endOptions := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !endOptions && arg == "--" {
+			endOptions = true
+			continue
+		}
+		if !endOptions && strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			name, _, hasValue := strings.Cut(name, "=")
+			if option := fs.Lookup(name); option != nil && !hasValue && !isBoolFlag(option) && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positions = append(positions, arg)
+	}
+	if code, ok := parseFlags(fs, flags); !ok {
+		return nil, code, false
+	}
+	return positions, 0, true
+}
+
 func duplicateSingletonFlag(fs *flag.FlagSet, args []string) string {
 	repeatable := map[string]bool{"kind": true, "tag": true, "state": true}
 	counts := make(map[string]int)
@@ -1699,10 +1876,11 @@ func writeJSON(out io.Writer, v any) error {
 func printRootHelp(out io.Writer) {
 	fmt.Fprint(out, `Usage:
   agentbus --help | -h | help
-  agentbus version [--json]
+  agentbus version | --version | -V [--json]
   agentbus backends [--json]
   agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]
   agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]
+  agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]
   agentbus transcript <job-id> [--follow] [--kind <kind>]... [--last <n>] [--since <rfc3339>] [--since-ordinal <n>] [--limit <n>] [--json]
   agentbus result <job-id> [--wait [--wait-timeout <duration>]] [--json]
   agentbus cancel <job-id> [--json]
