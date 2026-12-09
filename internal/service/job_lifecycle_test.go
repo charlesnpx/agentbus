@@ -1032,6 +1032,154 @@ func TestJobCancelRetainsCurrentTurnFinalEvidence(t *testing.T) {
 	t.Fatalf("durable canceled diagnostics = %#v, want backend cleanup uncertainty", stored.Diagnostics)
 }
 
+func TestJobGetReobservesUncertainCleanupOnGoneProcessGroup(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "reobserve-get"}}})
+	fixture := newOrphanReaperFixture()
+	server.processTable = summaryProcessTable{alive: false}
+	server.processGroups = fixture
+	server.processGroupGoneFn = fixture.processGroupGone
+
+	rootParams := submissionParams("reobserve-get-workspace", "root", "reobserve-get", t.TempDir(), "root task")
+	rootParams.TaskSpec.RetainSession = true
+	root := submitResultForTest(t, submitForTest(t, server, rootParams))
+
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MarkTerminal(root.JobID, jobstore.TerminalUpdate{
+		State:            protocol.PublicStateCompleted,
+		Cleanup:          protocol.CleanupClean,
+		BackendSessionID: "thread-root",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	childParams := submissionParams("reobserve-get-workspace", "child", "reobserve-get", t.TempDir(), "child task")
+	childParams.TaskSpec.ResumeJobID = root.JobID
+	child := submitResultForTest(t, submitForTest(t, server, childParams))
+	if _, err := store.MarkStarting(child.JobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordProcessClaim(child.JobID, fixture.claim()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MarkTerminal(child.JobID, jobstore.TerminalUpdate{
+		State:              protocol.PublicStateCanceled,
+		Cleanup:            protocol.CleanupUncertain,
+		BackendSessionID:   "thread-child",
+		CancellationReason: protocol.CancellationReasonOperator,
+		Diagnostics:        []string{"canceled process group did not exit within grace"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	liveGet := server.handleJobGet(mustJSON(t, protocol.JobGetParams{JobID: child.JobID}))
+	if liveGet.err != nil {
+		t.Fatalf("live job.get error = %#v", liveGet.err)
+	}
+	liveWire := liveGet.result.(protocol.JobRecordWire)
+	if liveWire.Cleanup != protocol.CleanupUncertain || liveWire.Resumable == nil || liveWire.Resumable.Eligible || !strings.Contains(liveWire.Resumable.Reason, protocol.SessionDiscardCleanupUncertain) {
+		t.Fatalf("live job.get = cleanup:%q resumable:%#v, want uncertain and ineligible", liveWire.Cleanup, liveWire.Resumable)
+	}
+
+	rootLiveGet := server.handleJobGet(mustJSON(t, protocol.JobGetParams{JobID: root.JobID}))
+	if rootLiveGet.err != nil {
+		t.Fatalf("live root job.get error = %#v", rootLiveGet.err)
+	}
+	rootLiveWire := rootLiveGet.result.(protocol.JobRecordWire)
+	if rootLiveWire.Resumable == nil || rootLiveWire.Resumable.Eligible || !strings.Contains(rootLiveWire.Resumable.Reason, protocol.SessionDiscardCleanupUncertain) {
+		t.Fatalf("live root job.get resumable = %#v, want ineligible while child group is live", rootLiveWire.Resumable)
+	}
+
+	fixture.groupLive = false
+
+	goneGet := server.handleJobGet(mustJSON(t, protocol.JobGetParams{JobID: child.JobID}))
+	if goneGet.err != nil {
+		t.Fatalf("gone job.get error = %#v", goneGet.err)
+	}
+	goneWire := goneGet.result.(protocol.JobRecordWire)
+	if goneWire.State != protocol.PublicStateCanceled || goneWire.Cleanup != protocol.CleanupClean || goneWire.Resumable == nil || !goneWire.Resumable.Eligible {
+		t.Fatalf("gone job.get = state:%q cleanup:%q resumable:%#v, want canceled clean eligible", goneWire.State, goneWire.Cleanup, goneWire.Resumable)
+	}
+	if !slices.Contains(goneWire.Diagnostics, "canceled process group did not exit within grace") {
+		t.Fatalf("gone job.get diagnostics = %#v, want preserved cancellation diagnostic", goneWire.Diagnostics)
+	}
+
+	stored, err := store.Get(child.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Cleanup != protocol.CleanupClean {
+		t.Fatalf("stored cleanup after job.get reobservation = %q, want clean", stored.Cleanup)
+	}
+	if len(fixture.signals) != 0 {
+		t.Fatalf("job.get reobservation sent signals: %#v", fixture.signals)
+	}
+}
+
+func TestJobGetReobservesUncertainLineageMemberFromCleanRoot(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "reobserve-lineage"}}})
+	fixture := newOrphanReaperFixture()
+	server.processTable = summaryProcessTable{alive: false}
+	server.processGroups = fixture
+	server.processGroupGoneFn = fixture.processGroupGone
+
+	rootParams := submissionParams("reobserve-lineage-workspace", "root", "reobserve-lineage", t.TempDir(), "root task")
+	rootParams.TaskSpec.RetainSession = true
+	root := submitResultForTest(t, submitForTest(t, server, rootParams))
+
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MarkTerminal(root.JobID, jobstore.TerminalUpdate{
+		State:            protocol.PublicStateCompleted,
+		Cleanup:          protocol.CleanupClean,
+		BackendSessionID: "thread-root",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	childParams := submissionParams("reobserve-lineage-workspace", "child", "reobserve-lineage", t.TempDir(), "child task")
+	childParams.TaskSpec.ResumeJobID = root.JobID
+	child := submitResultForTest(t, submitForTest(t, server, childParams))
+	if _, err := store.MarkStarting(child.JobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordProcessClaim(child.JobID, fixture.claim()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MarkTerminal(child.JobID, jobstore.TerminalUpdate{
+		State:            protocol.PublicStateCanceled,
+		Cleanup:          protocol.CleanupUncertain,
+		BackendSessionID: "thread-child",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fixture.groupLive = false
+
+	rootGet := server.handleJobGet(mustJSON(t, protocol.JobGetParams{JobID: root.JobID}))
+	if rootGet.err != nil {
+		t.Fatalf("root job.get error = %#v", rootGet.err)
+	}
+	rootWire := rootGet.result.(protocol.JobRecordWire)
+	if rootWire.Cleanup != protocol.CleanupClean || rootWire.Resumable == nil || !rootWire.Resumable.Eligible {
+		t.Fatalf("root job.get = cleanup:%q resumable:%#v, want clean and eligible after child reobservation", rootWire.Cleanup, rootWire.Resumable)
+	}
+	childStored, err := store.Get(child.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childStored.Cleanup != protocol.CleanupClean {
+		t.Fatalf("child cleanup after root job.get = %q, want clean", childStored.Cleanup)
+	}
+	if len(fixture.signals) != 0 {
+		t.Fatalf("root job.get reobservation sent signals: %#v", fixture.signals)
+	}
+}
+
 func TestJobCancelReturnsAfterUnretiredTurnStreamGrace(t *testing.T) {
 	// This fake event stream stays open past the containment grace, then emits
 	// a transcript-producing tail event after cancellation has returned.
@@ -1074,7 +1222,7 @@ func TestJobCancelReturnsAfterUnretiredTurnStreamGrace(t *testing.T) {
 	go func() {
 		cancelDone <- server.handleJobCancel(cancelRaw)
 	}()
-	completionBound := time.NewTimer(2 * server.turnDrainGrace)
+	completionBound := time.NewTimer(2 * time.Second)
 	defer completionBound.Stop()
 	select {
 	case canceled := <-cancelDone:
