@@ -97,6 +97,7 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 	}
 	backendName := taskSpecBackendName(input.taskSpec)
 	queueFullAtAdmission := backendName != "" && s.queueWouldExceed(backendName)
+	lowSpaceErr := s.checkAdmissionFreeSpace()
 	var executionBackend engine.Backend
 	record, deduplicated, err := store.SubmitTxWithLookup(input.key, input.canonicalTaskSpec, func(id string, lookup jobstore.RecordLookup) (jobstore.Record, error) {
 		// Everything in this factory is new-key-only: SubmitTx has already
@@ -134,6 +135,9 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 		if err != nil {
 			return jobstore.Record{}, err
 		}
+		if lowSpaceErr != nil {
+			return jobstore.Record{}, lowSpaceErr
+		}
 		if queueFullAtAdmission && spec.Backend == backendName {
 			return jobstore.Record{}, errQueueFull
 		}
@@ -149,6 +153,10 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 		}, nil
 	})
 	if err != nil {
+		var spaceErr *insufficientDiskSpaceError
+		if errors.As(err, &spaceErr) {
+			return requestOutcome{err: protocol.NewError(protocol.ErrorBackendUnavailable, "submission rejected: "+spaceErr.Error(), protocol.ErrorData{})}
+		}
 		if errors.Is(err, errQueueFull) {
 			return requestOutcome{err: protocol.NewError(protocol.ErrorQueueFull, fmt.Sprintf("submission rejected: daemon queue is full (maximum %d waiting jobs)", s.maxQueued), protocol.ErrorData{})}
 		}
@@ -170,6 +178,7 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 	// enqueueing it again would be the second launch the ordering forbids.
 	if !deduplicated {
 		s.enqueueQueuedJob(record, executionBackend)
+		s.notifyWaiters()
 	}
 	result := jobSubmitResult(record, deduplicated, timeout)
 	if record.State == protocol.PublicStateQueued {

@@ -21,7 +21,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const lowStateRootSpaceThresholdBytes uint64 = 256 * 1024 * 1024
+const (
+	lowStateRootSpaceThresholdBytes uint64 = 256 * 1024 * 1024
+	minAdmissionFreeSpaceBytes      uint64 = 64 * 1024 * 1024
+)
 
 // activeExecution is deliberately small. The retained adapter and
 // command.DirectCommandRunner own process-group creation, TERM, bounded wait,
@@ -775,7 +778,7 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		s.recordExecutionFailure(store, record, protocol.CleanupClean, protocol.FailureClassInternal, fmt.Errorf("resolve resume target: %w", err), nil)
 		return
 	}
-	if diagnostic := stateRootSpaceDiagnostic(s.stateRoot); diagnostic != "" {
+	if diagnostic := s.stateRootSpaceDiagnostic(); diagnostic != "" {
 		if updated, appendErr := store.AppendDiagnostic(record.JobID, diagnostic); appendErr != nil {
 			log.Printf("agentbus service: job %s cannot record state-root space diagnostic: %v", record.JobID, appendErr)
 		} else {
@@ -814,7 +817,10 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 	if record.Backend == "codex" {
 		layout := codexLayout(s.stateRoot)
 		if resumeTarget != nil {
-			codexHome, err := s.resumeCodexHome(store, *resumeTarget)
+			codexHome, managed, err := s.resumeCodexHome(store, *resumeTarget)
+			if managed != nil {
+				s.rememberManagedCodexHome(record.JobID, managed)
+			}
 			if err != nil {
 				s.recordExecutionFailure(store, record, protocol.CleanupClean, protocol.FailureClassInternal, fmt.Errorf("prepare resumed Codex home: %w", err), nil)
 				return
@@ -856,6 +862,7 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		return
 	}
 	record = started
+	s.notifyWaiters()
 	if run.cancellationRequested() {
 		return
 	}
@@ -987,24 +994,24 @@ func resumeTargetForExecution(store *jobstore.Store, spec protocol.TaskSpec) (*j
 	return &target, nil
 }
 
-// resumeCodexHome returns the exact CODEX_HOME at the root of a resume
+// resumeCodexHome opens and pins the exact CODEX_HOME at the root of a resume
 // lineage: that is where the backend thread actually lives. It intentionally
 // never creates a replacement, because a missing thread home must fail the new
 // job rather than making a fresh thread look like a resume.
-func (s *Server) resumeCodexHome(store *jobstore.Store, source jobstore.Record) (string, error) {
+func (s *Server) resumeCodexHome(store *jobstore.Store, source jobstore.Record) (string, *managedCodexHome, error) {
 	threadSource, err := resumeThreadSource(store, source)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if threadSource.JobID == "" || filepath.Base(threadSource.JobID) != threadSource.JobID || threadSource.CWD == "" {
-		return "", errors.New("resume target has no valid managed Codex home identity")
+		return "", nil, errors.New("resume target has no valid managed Codex home identity")
 	}
 	home, err := openExistingManagedCodexHome(codexLayout(s.stateRoot), threadSource.JobID)
 	if err != nil {
-		return "", fmt.Errorf("inspect source Codex home: %w", err)
+		return "", nil, fmt.Errorf("inspect source Codex home: %w", err)
 	}
-	defer home.close()
-	return home.path, nil
+	home.resumed = true
+	return home.path, home, nil
 }
 
 // resumeThreadSource follows persisted resumeJobId links to the job that
@@ -1286,7 +1293,11 @@ func collectTurn(s *Server, ctx context.Context, run *activeExecution, events <-
 				outcome.text = attemptFinalText(hasResult, result, assistant.String())
 				return outcome
 			}
+			prevActivity := run.itemActivity().LastActivityAt
 			absorbTurnEvent(run, &outcome, &assistant, &result, &hasResult, items, event)
+			if !run.itemActivity().LastActivityAt.Equal(prevActivity) {
+				s.notifyWaiters()
+			}
 		}
 	}
 }
@@ -1300,7 +1311,11 @@ func drainTurnEvents(s *Server, run *activeExecution, events <-chan engine.Event
 			if !ok {
 				return true
 			}
+			prevActivity := run.itemActivity().LastActivityAt
 			absorbTurnEvent(run, outcome, assistant, result, hasResult, items, event)
+			if !run.itemActivity().LastActivityAt.Equal(prevActivity) {
+				s.notifyWaiters()
+			}
 		case <-timer.C:
 			return false
 		}
@@ -1565,6 +1580,7 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 				}
 			}
 		}
+		s.notifyWaiters()
 		return
 	}
 	if errors.Is(err, jobstore.ErrTerminal) {
@@ -1592,6 +1608,7 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 			if home != nil {
 				home.close()
 			}
+			s.notifyWaiters()
 			return
 		} else if !errors.Is(failureErr, jobstore.ErrTerminal) {
 			err = errors.Join(err, fmt.Errorf("persist storage failure terminal record: %w", failureErr))
@@ -1608,23 +1625,63 @@ func appendRecordDiagnostics(recordDiagnostics, additional []string) []string {
 	return append(result, additional...)
 }
 
-func stateRootSpaceDiagnostic(root string) string {
-	var stats unix.Statfs_t
-	if err := unix.Statfs(root, &stats); err != nil {
+type insufficientDiskSpaceError struct {
+	available uint64
+	required  uint64
+}
+
+func (err *insufficientDiskSpaceError) Error() string {
+	return fmt.Sprintf("insufficient state-root free space: %d bytes available, minimum required is %d bytes", err.available, err.required)
+}
+
+func (s *Server) stateRootAvailableBytes() (uint64, error) {
+	if s == nil {
+		return 0, errors.New("nil service server")
+	}
+	if s.stateRootFreeSpaceFn != nil {
+		return s.stateRootFreeSpaceFn(s.stateRoot)
+	}
+	return statfsAvailableBytes(s.stateRoot)
+}
+
+func (s *Server) checkAdmissionFreeSpace() error {
+	available, err := s.stateRootAvailableBytes()
+	if err != nil {
+		return nil
+	}
+	if available < minAdmissionFreeSpaceBytes {
+		return &insufficientDiskSpaceError{
+			available: available,
+			required:  minAdmissionFreeSpaceBytes,
+		}
+	}
+	return nil
+}
+
+func (s *Server) stateRootSpaceDiagnostic() string {
+	available, err := s.stateRootAvailableBytes()
+	if err != nil {
 		return ""
-	}
-	if stats.Bavail <= 0 || stats.Bsize <= 0 {
-		return fmt.Sprintf("low state-root free space: less than %d bytes available; warning threshold is %d bytes", uint64(0), lowStateRootSpaceThresholdBytes)
-	}
-	blocks, blockSize := uint64(stats.Bavail), uint64(stats.Bsize)
-	available := ^uint64(0)
-	if blocks <= math.MaxUint64/blockSize {
-		available = blocks * blockSize
 	}
 	if available >= lowStateRootSpaceThresholdBytes {
 		return ""
 	}
 	return fmt.Sprintf("low state-root free space: %d bytes available; warning threshold is %d bytes", available, lowStateRootSpaceThresholdBytes)
+}
+
+func statfsAvailableBytes(root string) (uint64, error) {
+	var stats unix.Statfs_t
+	if err := unix.Statfs(root, &stats); err != nil {
+		return 0, err
+	}
+	if stats.Bavail <= 0 || stats.Bsize <= 0 {
+		return 0, nil
+	}
+	blocks, blockSize := uint64(stats.Bavail), uint64(stats.Bsize)
+	if blocks > math.MaxUint64/blockSize {
+		return math.MaxUint64, nil
+	}
+	return blocks * blockSize, nil
 }
 
 func executionFailureReason(err error) string {

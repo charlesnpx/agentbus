@@ -11,6 +11,13 @@ if [[ "${AGENTBUS_STRICT_DOCKER_INSIDE:-0}" != "1" ]]; then
     printf 'release-check: docker is required for the strict-capable lane\n' >&2
     exit 127
   fi
+  if ! docker_info_err=$(docker info 2>&1 >/dev/null); then
+    printf 'release-check: docker daemon is unavailable; ensure Docker (e.g. Docker Desktop) is running and accessible\n' >&2
+    if [[ -n "$docker_info_err" ]]; then
+      printf '%s\n' "$docker_info_err" >&2
+    fi
+    exit 1
+  fi
   printf 'release-check: entering strict-capable container image=%s\n' "$IMAGE"
   exec docker run --rm -i \
     -e AGENTBUS_STRICT_DOCKER_INSIDE=1 \

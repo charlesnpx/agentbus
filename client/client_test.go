@@ -573,7 +573,7 @@ func newOneShotClient(t *testing.T, response protocol.Response) (*Client, <-chan
 	client := &Client{
 		conn:    clientConn,
 		reader:  bufio.NewReader(clientConn),
-		pending: make(map[string]chan protocol.Response),
+		pending: make(map[string]pendingRequest),
 	}
 	requests := make(chan protocol.Request, 1)
 	done := make(chan error, 1)
@@ -1568,4 +1568,266 @@ func clientRepoRootFromCaller(t *testing.T) string {
 		t.Fatal("runtime.Caller failed")
 	}
 	return filepath.Clean(filepath.Join(filepath.Dir(file), ".."))
+}
+
+func TestClientJobWaitRoundTripAndTimeout(t *testing.T) {
+	client, err := newClient(Options{StateRoot: t.TempDir(), DisableAutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	client.conn = clientConn
+	client.reader = bufio.NewReader(clientConn)
+	go client.readLoop(clientConn, client.reader)
+	defer client.Close()
+
+	served := make(chan error, 1)
+	go func() {
+		defer serverConn.Close()
+		dec := json.NewDecoder(serverConn)
+		enc := json.NewEncoder(serverConn)
+
+		// First call: delayed event response
+		var req1 protocol.Request
+		if err := dec.Decode(&req1); err != nil {
+			served <- err
+			return
+		}
+		if req1.Method != protocol.MethodJobWait {
+			served <- fmt.Errorf("method = %q, want %q", req1.Method, protocol.MethodJobWait)
+			return
+		}
+		var params1 JobWaitParams
+		if err := json.Unmarshal(req1.Params, &params1); err != nil {
+			served <- err
+			return
+		}
+		if len(params1.JobIDs) != 1 || params1.JobIDs[0] != "job-1" || params1.TimeoutMS != 500 || params1.QuietAfterMS != 200 {
+			served <- fmt.Errorf("unexpected params1: %+v", params1)
+			return
+		}
+		time.Sleep(80 * time.Millisecond)
+		now := time.Date(2026, time.December, 9, 12, 0, 0, 0, time.UTC)
+		if err := enc.Encode(protocol.Response{
+			JSONRPC: "2.0",
+			ID:      req1.ID,
+			Result: JobWaitResult{
+				Events: []WaitEventWire{{
+					Event:    WaitEventFinished,
+					JobID:    "job-1",
+					Backend:  "codex",
+					State:    protocol.PublicStateCompleted,
+					QueuedAt: now,
+				}},
+				Cursor:   "cur-1",
+				TimedOut: false,
+			},
+		}); err != nil {
+			served <- err
+			return
+		}
+
+		// Second call: timed-out response
+		var req2 protocol.Request
+		if err := dec.Decode(&req2); err != nil {
+			served <- err
+			return
+		}
+		var params2 JobWaitParams
+		if err := json.Unmarshal(req2.Params, &params2); err != nil {
+			served <- err
+			return
+		}
+		if params2.Cursor != "cur-1" {
+			served <- fmt.Errorf("params2.Cursor = %q, want cur-1", params2.Cursor)
+			return
+		}
+		served <- enc.Encode(protocol.Response{
+			JSONRPC: "2.0",
+			ID:      req2.ID,
+			Result: JobWaitResult{
+				Events:   []WaitEventWire{},
+				Cursor:   "cur-1",
+				TimedOut: true,
+			},
+		})
+	}()
+
+	res1, err := client.JobWait(context.Background(), JobWaitParams{
+		JobIDs:       []string{"job-1"},
+		TimeoutMS:    500,
+		QuietAfterMS: 200,
+	})
+	if err != nil {
+		t.Fatalf("JobWait 1 error = %v", err)
+	}
+	if res1.TimedOut || res1.Cursor != "cur-1" || len(res1.Events) != 1 || res1.Events[0].Event != WaitEventFinished {
+		t.Fatalf("JobWait 1 result = %+v", res1)
+	}
+
+	res2, err := client.JobWait(context.Background(), JobWaitParams{
+		JobIDs:    []string{"job-1"},
+		Cursor:    res1.Cursor,
+		TimeoutMS: 500,
+	})
+	if err != nil {
+		t.Fatalf("JobWait 2 error = %v", err)
+	}
+	if !res2.TimedOut || res2.Cursor != "cur-1" || len(res2.Events) != 0 {
+		t.Fatalf("JobWait 2 result = %+v", res2)
+	}
+
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClientJobWaitCancelClosesConnection(t *testing.T) {
+	client, err := newClient(Options{StateRoot: t.TempDir(), DisableAutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	client.conn = clientConn
+	client.reader = bufio.NewReader(clientConn)
+	go client.readLoop(clientConn, client.reader)
+	defer client.Close()
+
+	eofSeen := make(chan struct{})
+	go func() {
+		defer serverConn.Close()
+		reader := bufio.NewReader(serverConn)
+		if _, err := reader.ReadBytes('\n'); err != nil {
+			return
+		}
+		// Block reading until client drops the connection on cancel.
+		_, _ = reader.ReadByte()
+		close(eofSeen)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = client.JobWait(ctx, JobWaitParams{JobIDs: []string{"job-1"}, TimeoutMS: 60000})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("JobWait error = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-eofSeen:
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe EOF after JobWait context canceled")
+	}
+}
+
+type delayedReadErrorConn struct {
+	net.Conn
+	releaseErr chan struct{}
+	readOnce   sync.Once
+	readDone   chan struct{}
+}
+
+func (c *delayedReadErrorConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		<-c.releaseErr
+		c.readOnce.Do(func() { close(c.readDone) })
+	}
+	return n, err
+}
+
+func TestClientDropConnectionOldReadLoopDoesNotFailNewConnection(t *testing.T) {
+	client, err := newClient(Options{StateRoot: t.TempDir(), DisableAutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	oldPipeClient, oldPipeServer := net.Pipe()
+	defer oldPipeServer.Close()
+	oldConn := &delayedReadErrorConn{
+		Conn:       oldPipeClient,
+		releaseErr: make(chan struct{}),
+		readDone:   make(chan struct{}),
+	}
+	client.conn = oldConn
+	client.reader = bufio.NewReader(oldConn)
+	go client.readLoop(oldConn, client.reader)
+
+	// Drop the old connection while its readLoop is still delayed before handling the error.
+	client.dropConnection(oldConn)
+
+	// Install a new connection and start a request on it before the old readLoop finishes unwinding.
+	newClientConn, newServerConn := net.Pipe()
+	defer newServerConn.Close()
+	client.mu.Lock()
+	client.conn = newClientConn
+	client.reader = bufio.NewReader(newClientConn)
+	client.mu.Unlock()
+	go client.readLoop(newClientConn, client.reader)
+
+	newReqReceived := make(chan protocol.Request, 1)
+	releaseNewReply := make(chan struct{})
+	serverErr := make(chan error, 1)
+	go func() {
+		dec := json.NewDecoder(newServerConn)
+		var req protocol.Request
+		if err := dec.Decode(&req); err != nil {
+			serverErr <- err
+			return
+		}
+		newReqReceived <- req
+		<-releaseNewReply
+		serverErr <- json.NewEncoder(newServerConn).Encode(protocol.Response{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  JobGetResult{JobID: "job-new", State: protocol.PublicStateCompleted},
+		})
+	}()
+
+	getDone := make(chan struct {
+		res JobGetResult
+		err error
+	}, 1)
+	go func() {
+		res, err := client.JobGet(context.Background(), JobGetParams{JobID: "job-new"})
+		getDone <- struct {
+			res JobGetResult
+			err error
+		}{res: res, err: err}
+	}()
+
+	select {
+	case <-newReqReceived:
+	case <-time.After(time.Second):
+		t.Fatal("new connection did not receive JobGet request")
+	}
+
+	// Let the old readLoop observe its error and run failPendingForConn while newConn has an in-flight request.
+	close(oldConn.releaseErr)
+	select {
+	case <-oldConn.readDone:
+	case <-time.After(time.Second):
+		t.Fatal("old readLoop did not exit")
+	}
+	// Give the old readLoop a moment to finish failPendingForConn and its connection check.
+	time.Sleep(20 * time.Millisecond)
+
+	// Now reply on the new connection; JobGet must succeed and client.conn must remain newClientConn.
+	close(releaseNewReply)
+	select {
+	case got := <-getDone:
+		if got.err != nil || got.res.JobID != "job-new" || got.res.State != protocol.PublicStateCompleted {
+			t.Fatalf("new connection JobGet = (%+v, %v), want completed job-new", got.res, got.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new connection JobGet did not complete")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	activeConn := client.conn
+	client.mu.Unlock()
+	if activeConn != newClientConn {
+		t.Fatalf("client.conn = %v, want newClientConn", activeConn)
+	}
 }

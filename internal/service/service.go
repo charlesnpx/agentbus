@@ -32,6 +32,7 @@ const (
 	defaultMaxJobsPerBackend = 12
 	defaultMaxQueued         = 64
 	oversizedWriteTimeout    = time.Second
+	defaultWaitPollInterval  = 5 * time.Second
 )
 
 var (
@@ -81,8 +82,8 @@ type Config struct {
 	Backends        []engine.Backend
 	BackendDefaults map[string]BackendDefaults
 
-	// CodexAuthHome selects the operator home from which auth.json and
-	// config.toml are linked into a managed per-job CODEX_HOME.
+	// CodexAuthHome selects the operator home from which auth.json is linked
+	// and a sanitized config.toml is copied into a managed per-job CODEX_HOME.
 	CodexAuthHome string
 
 	IdleTimeout       time.Duration
@@ -196,20 +197,29 @@ type Server struct {
 	// beforeSocketStateFlockHook lets the stale-replacement regression test
 	// establish that a loser encounters the winner's held flock before release.
 	beforeSocketStateFlockHook func(*os.File)
-	// Test seams for the revocation transaction and the post-commit removal window.
+	// Test seams for the revocation transaction, post-commit removal window,
+	// mid-pass prune synchronization, and state-root free-space checks.
 	discardSessionCommit func(*jobstore.Store, string) (jobstore.Record, error)
 	beforeDiscardRemoval func()
 	afterDiscardHomeOpen func()
+	beforePruneCodexHome func(jobID string)
+	stateRootFreeSpaceFn func(string) (uint64, error)
 
 	clients    atomic.Int64
 	accepting  atomic.Int64
 	activeJobs atomic.Int64
 
-	admissionMu sync.Mutex
-	draining    bool
-	handlers    int
-	handlerWG   sync.WaitGroup
-	quietChange chan struct{}
+	admissionMu  sync.Mutex
+	draining     bool
+	handlers     int
+	waitHandlers int
+	handlerWG    sync.WaitGroup
+	quietChange  chan struct{}
+
+	waitersMu        sync.Mutex
+	waitersCh        chan struct{}
+	waitPollInterval time.Duration
+	waitNowFn        func() time.Time
 
 	mu                 sync.Mutex
 	lastActivity       time.Time
@@ -316,6 +326,8 @@ func New(cfg Config) (*Server, error) {
 		readyHook:         cfg.ReadyHook,
 		lastActivity:      time.Now().UTC(),
 		quietChange:       make(chan struct{}, 1),
+		waitersCh:         make(chan struct{}),
+		waitPollInterval:  defaultWaitPollInterval,
 	}, nil
 }
 
@@ -513,6 +525,7 @@ func (s *Server) startShutdown(lifecycle *serveLifecycle, onlyIfQuiet bool) bool
 		go s.finishShutdown(lifecycle)
 	})
 	s.admissionMu.Unlock()
+	s.notifyWaiters()
 	return true
 }
 
@@ -567,11 +580,62 @@ func (s *Server) endRequest() {
 	s.notifyQuietChange()
 }
 
+// beginWaitRequest tracks blocked job.wait handlers separately from s.handlers
+// so stale-binary quiet drains do not stall on long-lived waiters while still
+// waiting on handlerWG for each waiter to return daemon_draining cleanly.
+func (s *Server) beginWaitRequest() bool {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if s.draining {
+		return false
+	}
+	s.waitHandlers++
+	s.handlerWG.Add(1)
+	return true
+}
+
+func (s *Server) endWaitRequest() {
+	s.admissionMu.Lock()
+	s.waitHandlers--
+	s.handlerWG.Done()
+	s.admissionMu.Unlock()
+	s.notifyQuietChange()
+}
+
 func (s *Server) notifyQuietChange() {
 	select {
 	case s.quietChange <- struct{}{}:
 	default:
 	}
+}
+
+func (s *Server) isDraining() bool {
+	s.admissionMu.Lock()
+	draining := s.draining
+	s.admissionMu.Unlock()
+	return draining
+}
+
+func (s *Server) waitersChannel() <-chan struct{} {
+	s.waitersMu.Lock()
+	if s.waitersCh == nil {
+		s.waitersCh = make(chan struct{})
+	}
+	ch := s.waitersCh
+	s.waitersMu.Unlock()
+	return ch
+}
+
+func (s *Server) notifyWaiters() {
+	if s == nil {
+		return
+	}
+	s.waitersMu.Lock()
+	if s.waitersCh != nil {
+		close(s.waitersCh)
+		s.waitersCh = make(chan struct{})
+	}
+	s.waitersMu.Unlock()
 }
 
 func waitForChannel(ctx context.Context, done <-chan struct{}) error {

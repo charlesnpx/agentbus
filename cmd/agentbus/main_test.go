@@ -259,8 +259,29 @@ func TestDuplicateSingletonFlagIsUsageError(t *testing.T) {
 	}
 }
 
+func TestVersionAliasesSupportTextAndJSON(t *testing.T) {
+	a := testApp(t)
+	for _, alias := range []string{"--version", "-V"} {
+		t.Run(alias, func(t *testing.T) {
+			code, stdout, stderr := runTestCLI(t, a, []string{alias})
+			if code != 0 || stderr != "" || stdout != "agentbus test protocol 4\n" {
+				t.Fatalf("%s text = (%d, %q, %q)", alias, code, stdout, stderr)
+			}
+			code, stdout, stderr = runTestCLI(t, a, []string{alias, "--json"})
+			if code != 0 || stderr != "" {
+				t.Fatalf("%s json = (%d, %q, %q)", alias, code, stdout, stderr)
+			}
+			var got versionOutput
+			decodeJSON(t, stdout, &got)
+			if got.Version != "test" || got.Schema != cliJSONSchema || got.ProtocolVersion != protocol.Version {
+				t.Fatalf("%s json output = %+v", alias, got)
+			}
+		})
+	}
+}
+
 func TestDeletedCommandIsUnknown(t *testing.T) {
-	for _, command := range []string{"setup", "--version", "-version", "-V"} {
+	for _, command := range []string{"setup", "-version"} {
 		t.Run(command, func(t *testing.T) {
 			a := testApp(t)
 			code, stdout, stderr := runTestCLI(t, a, []string{command})
@@ -1096,6 +1117,8 @@ type fakeProtocolClient struct {
 	jobGetFunc       func(context.Context, agentclient.JobGetParams) (agentclient.JobGetResult, error)
 	list             agentclient.JobListResult
 	listParams       []agentclient.JobListParams
+	waitResult       agentclient.JobWaitResult
+	waitParams       []agentclient.JobWaitParams
 	transcripts      map[string]agentclient.JobTranscriptResult
 	transcriptParams []agentclient.JobTranscriptParams
 	transcriptFunc   func(agentclient.JobTranscriptParams, int) (agentclient.JobTranscriptResult, error)
@@ -1137,6 +1160,14 @@ func (c *fakeProtocolClient) JobList(_ context.Context, params agentclient.JobLi
 	}
 	c.listParams = append(c.listParams, params)
 	return c.list, nil
+}
+
+func (c *fakeProtocolClient) JobWait(_ context.Context, params agentclient.JobWaitParams) (agentclient.JobWaitResult, error) {
+	if c.err != nil {
+		return agentclient.JobWaitResult{}, c.err
+	}
+	c.waitParams = append(c.waitParams, params)
+	return c.waitResult, nil
 }
 
 func (c *fakeProtocolClient) JobTranscript(_ context.Context, params agentclient.JobTranscriptParams) (agentclient.JobTranscriptResult, error) {
@@ -1212,4 +1243,166 @@ func verifiedResultForTest(t *testing.T, value string) *protocol.ResultInfoWire 
 	}
 	sum := sha256.Sum256([]byte(value))
 	return &protocol.ResultInfoWire{Text: value, ResultPath: path, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(value))}
+}
+
+func TestWaitCommandTextJSONAndTimeout(t *testing.T) {
+	t.Run("events text output and default thresholds", func(t *testing.T) {
+		now := time.Date(2026, time.December, 9, 12, 0, 0, 0, time.UTC)
+		client := &fakeProtocolClient{
+			waitResult: agentclient.JobWaitResult{
+				Events: []agentclient.WaitEventWire{
+					{
+						Event:    agentclient.WaitEventFinished,
+						JobID:    "job-1",
+						Backend:  "codex",
+						State:    protocol.PublicStateCompleted,
+						Tags:     map[string]string{"unit": "AB-1", "run": "ab20"},
+						QueuedAt: now,
+					},
+					{
+						Event:    agentclient.WaitEventProcessGone,
+						JobID:    "job-2",
+						Backend:  "codex",
+						State:    protocol.PublicStateRunning,
+						Liveness: protocol.LivenessGone,
+						QueuedAt: now,
+					},
+				},
+				Cursor:   "tok-1",
+				TimedOut: false,
+			},
+		}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+
+		code, stdout, stderr := runTestCLI(t, a, []string{"wait", "job-1", "job-2"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("wait text = (%d, %q, %q)", code, stdout, stderr)
+		}
+		want := "finished job-1 state=completed tags=run=ab20,unit=AB-1\n" +
+			"process_gone job-2 state=running liveness=gone\n" +
+			"cursor=tok-1\n"
+		if stdout != want {
+			t.Fatalf("wait stdout =\n%q\nwant:\n%q", stdout, want)
+		}
+		if len(client.waitParams) != 1 {
+			t.Fatalf("waitParams = %+v", client.waitParams)
+		}
+		got := client.waitParams[0]
+		if !slices.Equal(got.JobIDs, []string{"job-1", "job-2"}) ||
+			got.TimeoutMS != 180000 ||
+			got.QuietAfterMS != 180000 ||
+			got.QueuedAfterMS != 300000 ||
+			got.FirstCheckAfterMS != 0 {
+			t.Fatalf("wait defaults = %+v", got)
+		}
+	})
+
+	t.Run("timeout text output exits 0", func(t *testing.T) {
+		client := &fakeProtocolClient{
+			waitResult: agentclient.JobWaitResult{
+				Events:   []agentclient.WaitEventWire{},
+				Cursor:   "tok-empty",
+				TimedOut: true,
+			},
+		}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+
+		code, stdout, stderr := runTestCLI(t, a, []string{
+			"wait", "--tag", "run=ab20", "--ignore-finished",
+			"--timeout", "10s", "--quiet-after", "0s", "--queued-after", "0s", "--first-check-after", "30s",
+		})
+		if code != 0 || stderr != "" {
+			t.Fatalf("wait timeout = (%d, %q, %q)", code, stdout, stderr)
+		}
+		if stdout != "no event\ncursor=tok-empty\n" {
+			t.Fatalf("wait timeout stdout = %q", stdout)
+		}
+		got := client.waitParams[0]
+		if got.Tags["run"] != "ab20" || !got.IgnoreFinished || got.TimeoutMS != 10000 || got.QuietAfterMS != 0 || got.QueuedAfterMS != 0 || got.FirstCheckAfterMS != 30000 {
+			t.Fatalf("wait params = %+v", got)
+		}
+	})
+
+	t.Run("json output emits JobWaitResult directly", func(t *testing.T) {
+		client := &fakeProtocolClient{
+			waitResult: agentclient.JobWaitResult{
+				Events:   []agentclient.WaitEventWire{},
+				Cursor:   "tok-json",
+				TimedOut: true,
+			},
+		}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+
+		code, stdout, stderr := runTestCLI(t, a, []string{"wait", "--workspace-key", "ws-1", "--cursor", "prev", "--json"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("wait json = (%d, %q, %q)", code, stdout, stderr)
+		}
+		var decoded agentclient.JobWaitResult
+		decodeJSON(t, stdout, &decoded)
+		if !decoded.TimedOut || decoded.Cursor != "tok-json" || decoded.Events == nil || len(decoded.Events) != 0 {
+			t.Fatalf("wait json decoded = %+v", decoded)
+		}
+		if client.waitParams[0].WorkspaceKey != "ws-1" || client.waitParams[0].Cursor != "prev" {
+			t.Fatalf("wait params = %+v", client.waitParams[0])
+		}
+	})
+}
+
+func TestWaitCommandUsageAndTransportErrors(t *testing.T) {
+	badCases := [][]string{
+		{"wait"},
+		{"wait", "job-1", "--workspace-key", "ws-1"},
+		{"wait", "job-1", "--tag", "run=ab20"},
+		{"wait", "--workspace-key", "ws-1", "--ignore-finished", "--cursor", "tok"},
+		{"wait", "job-1", "--timeout", "180"},
+		{"wait", "job-1", "--timeout", "0s"},
+		{"wait", "job-1", "--timeout", "5h"},
+		{"wait", "job-1", "--quiet-after", "-1s"},
+		{"wait", "--tag", "invalid"},
+	}
+	for _, args := range badCases {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			a := testApp(t)
+			a.clientConnect = func(context.Context, agentclient.Options) (protocolClient, error) {
+				t.Fatal("invalid wait args attempted to connect to daemon")
+				return nil, nil
+			}
+			code, stdout, stderr := runTestCLI(t, a, args)
+			if code != 2 || stdout != "" || stderr == "" {
+				t.Fatalf("args=%v got=(%d, %q, %q), want exit 2", args, code, stdout, stderr)
+			}
+		})
+	}
+
+	t.Run("daemon startup failure exits 11", func(t *testing.T) {
+		a := testApp(t)
+		a.clientConnect = func(context.Context, agentclient.Options) (protocolClient, error) {
+			return nil, &daemonlaunch.StartupError{Kind: daemonlaunch.ErrReadinessEOF}
+		}
+		code, _, stderr := runTestCLI(t, a, []string{"wait", "job-1"})
+		if code != cliExitDaemonStartupFailure || !strings.Contains(stderr, "wait:") {
+			t.Fatalf("startup failure = (%d, %q), want exit 11", code, stderr)
+		}
+	})
+
+	t.Run("transport error exits 1", func(t *testing.T) {
+		client := &fakeProtocolClient{err: errors.New("connection closed")}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+		code, _, stderr := runTestCLI(t, a, []string{"wait", "job-1"})
+		if code != 1 || !strings.Contains(stderr, "connection closed") {
+			t.Fatalf("transport error = (%d, %q), want exit 1", code, stderr)
+		}
+	})
+
+	t.Run("root help mentions wait and --version", func(t *testing.T) {
+		a := testApp(t)
+		code, stdout, stderr := runTestCLI(t, a, []string{"--help"})
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "agentbus wait") || !strings.Contains(stdout, "--version") {
+			t.Fatalf("root help = (%d, %q, %q)", code, stdout, stderr)
+		}
+	})
 }

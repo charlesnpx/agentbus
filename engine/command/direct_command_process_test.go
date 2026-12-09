@@ -270,7 +270,7 @@ trap 'exit 0' TERM
 /bin/sh -c '
 	trap "" TERM
 	printf "child-ready:%s\\n" "$$"
-	while :; do read -r ignored; done
+	exec sleep 30
 ' &
 wait
 `},

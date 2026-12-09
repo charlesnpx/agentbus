@@ -268,6 +268,7 @@ func (s *Server) handleJobCancel(raw json.RawMessage) requestOutcome {
 		}
 	}
 
+	s.notifyWaiters()
 	return requestOutcome{result: protocol.JobCancelResult{JobID: terminal.JobID, State: projectedState(terminal)}}
 }
 
@@ -325,6 +326,7 @@ func (s *Server) cancelQueuedJob(store *jobstore.Store, record jobstore.Record) 
 
 	s.dispatchQueuedLocked()
 	s.executionMu.Unlock()
+	s.notifyWaiters()
 	return requestOutcome{result: protocol.JobCancelResult{JobID: terminal.JobID, State: projectedState(terminal)}}, true
 }
 
@@ -356,6 +358,18 @@ func (s *Server) jobRecordWire(record jobstore.Record) (protocol.JobRecordWire, 
 	if err != nil {
 		return protocol.JobRecordWire{}, err
 	}
+	store, err := s.ensureJobStore()
+	if err != nil {
+		return protocol.JobRecordWire{}, err
+	}
+	record, resumable, err := s.projectResumable(store, record)
+	if err != nil {
+		return protocol.JobRecordWire{}, err
+	}
+	root, err := resumeThreadSource(store, record)
+	if err != nil {
+		return protocol.JobRecordWire{}, err
+	}
 	var tags map[string]string
 	if spec.Tags != nil {
 		tags = *spec.Tags
@@ -377,14 +391,6 @@ func (s *Server) jobRecordWire(record jobstore.Record) (protocol.JobRecordWire, 
 	modelRequested := cloneRequestedValue(spec.Model)
 	effortRequested := cloneRequestedValue(spec.Effort)
 	modelReported, effortReported := s.projectedSelection(record)
-	store, err := s.ensureJobStore()
-	if err != nil {
-		return protocol.JobRecordWire{}, err
-	}
-	root, err := resumeThreadSource(store, record)
-	if err != nil {
-		return protocol.JobRecordWire{}, err
-	}
 	wire := protocol.JobRecordWire{
 		JobID:              record.JobID,
 		WorkspaceKey:       record.WorkspaceKey,
@@ -400,7 +406,7 @@ func (s *Server) jobRecordWire(record jobstore.Record) (protocol.JobRecordWire, 
 		Timeout:            timeout,
 		Deadline:           deadline,
 		RemainingMs:        remaining,
-		Resumable:          s.resumableProjection(record),
+		Resumable:          resumable,
 		ModelRequested:     modelRequested,
 		EffortRequested:    effortRequested,
 		Result:             projectResult(record),
@@ -507,36 +513,70 @@ func (s *Server) jobDeadlineProjection(record jobstore.Record, timeout *engine.T
 
 func (s *Server) resumableProjection(record jobstore.Record) *protocol.ResumableProjection {
 	spec := protocol.TaskSpec{Backend: record.Backend, ResumeJobID: record.JobID}
-	reason := resumeTargetIneligibilityReason(spec, record)
-	if reason != "" {
+	if reason := resumeTargetIneligibilityReason(spec, record); reason != "" {
 		return &protocol.ResumableProjection{Eligible: false, Reason: reason}
 	}
 	store, err := s.ensureJobStore()
 	if err != nil {
 		return &protocol.ResumableProjection{Eligible: false, Reason: err.Error()}
 	}
-	records, active, err := s.lineageSnapshot(store)
-	if err == nil {
-		var root jobstore.Record
-		var members []jobstore.Record
-		root, members, err = lineageMembers(records, spec.ResumeJobID)
-		if err == nil {
-			err = s.validateResumeLineage(spec, root, members, active)
-		}
-	}
+	_, projection, err := s.projectResumable(store, record)
 	if err != nil {
 		return &protocol.ResumableProjection{Eligible: false, Reason: err.Error()}
 	}
-	if record.State == protocol.PublicStateCompleted {
-		return &protocol.ResumableProjection{
-			Eligible: true,
-			Reason:   "recorded backend session was retained because the job was submitted with session retention",
+	return projection
+}
+
+func (s *Server) projectResumable(store *jobstore.Store, record jobstore.Record) (jobstore.Record, *protocol.ResumableProjection, error) {
+	spec := protocol.TaskSpec{Backend: record.Backend, ResumeJobID: record.JobID}
+	reason := resumeTargetIneligibilityReason(spec, record)
+	if !record.State.IsTerminal() {
+		return record, &protocol.ResumableProjection{Eligible: false, Reason: reason}, nil
+	}
+	if reason != "" && record.Cleanup != protocol.CleanupUncertain {
+		return record, &protocol.ResumableProjection{Eligible: false, Reason: reason}, nil
+	}
+	records, active, err := s.lineageSnapshot(store)
+	if err != nil {
+		if reason != "" {
+			return record, &protocol.ResumableProjection{Eligible: false, Reason: reason}, nil
+		}
+		return record, &protocol.ResumableProjection{Eligible: false, Reason: err.Error()}, nil
+	}
+	root, members, err := lineageMembers(records, spec.ResumeJobID)
+	if err != nil {
+		if reason != "" {
+			return record, &protocol.ResumableProjection{Eligible: false, Reason: reason}, nil
+		}
+		return record, &protocol.ResumableProjection{Eligible: false, Reason: err.Error()}, nil
+	}
+	if err := s.reobserveLineageCleanup(store, members, active); err != nil {
+		return record, nil, err
+	}
+	for _, member := range members {
+		if member.JobID == record.JobID {
+			record = member
+		}
+		if member.JobID == root.JobID {
+			root = member
 		}
 	}
-	return &protocol.ResumableProjection{
+	if reason != "" {
+		return record, &protocol.ResumableProjection{Eligible: false, Reason: reason}, nil
+	}
+	if err := s.validateResumeLineage(spec, root, members, active); err != nil {
+		return record, &protocol.ResumableProjection{Eligible: false, Reason: err.Error()}, nil
+	}
+	if record.State == protocol.PublicStateCompleted {
+		return record, &protocol.ResumableProjection{
+			Eligible: true,
+			Reason:   "recorded backend session was retained because the job was submitted with session retention",
+		}, nil
+	}
+	return record, &protocol.ResumableProjection{
 		Eligible: true,
 		Reason:   fmt.Sprintf("backend session is recorded and was kept because the job ended %s; failed, canceled, and unknown jobs keep their session", record.State),
-	}
+	}, nil
 }
 
 func taskSpecForProjection(record jobstore.Record) (protocol.TaskSpec, *engine.TimeoutResolution, error) {

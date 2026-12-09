@@ -3,8 +3,10 @@
 package service
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -16,7 +18,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var codexHomeLinkedFiles = []string{"auth.json", "config.toml"}
+var (
+	codexHomeLinkedFiles       = []string{"auth.json"}
+	codexTransientBloatEntries = []string{
+		"plugins",
+		"cache",
+		"tmp",
+		"logs_2.sqlite",
+		"logs_2.sqlite-wal",
+		"logs_2.sqlite-shm",
+	}
+)
+
+const codexHomeConfigFile = "config.toml"
 
 // managedCodexHome pins the private conversation directory and its parent so
 // cleanup can verify the directory identity before removing it.
@@ -27,6 +41,10 @@ type managedCodexHome struct {
 	directoryFD int
 	dev         uint64
 	ino         uint64
+	// resumed marks a pinned handle to an existing root conversation home shared
+	// by a continuation job. Finalization cleans only transient bloat and never
+	// removes the root home directory itself.
+	resumed bool
 }
 
 func (home *managedCodexHome) close() {
@@ -93,6 +111,9 @@ func (s *Server) prepareCodexHome(layout engine.WorkspaceLayout, jobID string) (
 		if err = linkManagedCodexHomeFile(sourceHome, managed, name); err != nil {
 			return path, managed, err
 		}
+	}
+	if err = writeSanitizedCodexConfig(sourceHome, managed); err != nil {
+		return path, managed, err
 	}
 	return path, managed, nil
 }
@@ -270,6 +291,320 @@ func linkManagedCodexHomeFile(sourceHome string, destination *managedCodexHome, 
 	return nil
 }
 
+func writeSanitizedCodexConfig(sourceHome string, destination *managedCodexHome) error {
+	if destination == nil || destination.directoryFD < 0 {
+		return errors.New("managed Codex home is unavailable")
+	}
+	source := filepath.Join(sourceHome, codexHomeConfigFile)
+	srcFile, err := os.Open(source)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open Codex %s: %w", codexHomeConfigFile, err)
+	}
+	info, statErr := srcFile.Stat()
+	if statErr != nil {
+		_ = srcFile.Close()
+		return fmt.Errorf("stat Codex %s: %w", codexHomeConfigFile, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = srcFile.Close()
+		return fmt.Errorf("Codex %s is not a regular file", codexHomeConfigFile)
+	}
+	raw, readErr := io.ReadAll(srcFile)
+	closeErr := srcFile.Close()
+	if readErr != nil {
+		return fmt.Errorf("read Codex %s: %w", codexHomeConfigFile, readErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close operator Codex %s: %w", codexHomeConfigFile, closeErr)
+	}
+
+	sanitized := sanitizeCodexConfigTOML(raw)
+	fd, err := unix.Openat(
+		destination.directoryFD,
+		codexHomeConfigFile,
+		unix.O_CREAT|unix.O_WRONLY|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+		0o600,
+	)
+	if err != nil {
+		return fmt.Errorf("create Codex %s: %w", codexHomeConfigFile, err)
+	}
+	if err := unix.Fchmod(fd, 0o600); err != nil {
+		_ = unix.Close(fd)
+		return fmt.Errorf("secure Codex %s: %w", codexHomeConfigFile, err)
+	}
+	dstFile := os.NewFile(uintptr(fd), filepath.Join(destination.path, codexHomeConfigFile))
+	_, writeErr := dstFile.Write(sanitized)
+	dstCloseErr := dstFile.Close()
+	if writeErr != nil {
+		return fmt.Errorf("write Codex %s: %w", codexHomeConfigFile, writeErr)
+	}
+	if dstCloseErr != nil {
+		return fmt.Errorf("close Codex %s: %w", codexHomeConfigFile, dstCloseErr)
+	}
+	return nil
+}
+
+// sanitizeCodexConfigTOML removes top-level model, model_provider, and
+// model_reasoning_effort assignments while keeping comments, other top-level
+// keys, and all table sections intact.
+func sanitizeCodexConfigTOML(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out bytes.Buffer
+	out.Grow(len(raw))
+
+	inTable := false
+	multilineQuote := ""
+	bracketDepth := 0
+	droppingValue := false
+	firstLine := true
+
+	for offset := 0; offset < len(raw); {
+		end := bytes.IndexByte(raw[offset:], '\n')
+		var line []byte
+		if end < 0 {
+			line = raw[offset:]
+			offset = len(raw)
+		} else {
+			line = raw[offset : offset+end+1]
+			offset += end + 1
+		}
+
+		if inTable {
+			out.Write(line)
+			continue
+		}
+
+		if multilineQuote != "" || bracketDepth > 0 {
+			advanceTOMLValueState(string(line), &multilineQuote, &bracketDepth)
+			if !droppingValue {
+				out.Write(line)
+			}
+			if multilineQuote == "" && bracketDepth == 0 {
+				droppingValue = false
+			}
+			firstLine = false
+			continue
+		}
+
+		text := string(line)
+		if firstLine {
+			text = strings.TrimPrefix(text, "\xef\xbb\xbf")
+			firstLine = false
+		}
+		trimmed := strings.TrimLeft(text, " \t")
+		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == '\r' || trimmed[0] == '\n' {
+			out.Write(line)
+			continue
+		}
+		if trimmed[0] == '[' {
+			inTable = true
+			out.Write(line)
+			continue
+		}
+
+		key, rest, isSimpleKey := parseTOMLTopLevelKey(trimmed)
+		if isSimpleKey && isStrippedCodexConfigKey(key) {
+			advanceTOMLValueState(rest, &multilineQuote, &bracketDepth)
+			if multilineQuote != "" || bracketDepth > 0 {
+				droppingValue = true
+			}
+			continue
+		}
+
+		if eq := findTOMLAssignment(trimmed); eq >= 0 {
+			advanceTOMLValueState(trimmed[eq+1:], &multilineQuote, &bracketDepth)
+		}
+		out.Write(line)
+	}
+	return out.Bytes()
+}
+
+func isStrippedCodexConfigKey(key string) bool {
+	switch key {
+	case "model", "model_provider", "model_reasoning_effort":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseTOMLTopLevelKey(trimmed string) (key, rest string, ok bool) {
+	if trimmed == "" {
+		return "", "", false
+	}
+	var idx int
+	switch trimmed[0] {
+	case '"':
+		var b strings.Builder
+		idx = 1
+		closed := false
+		for idx < len(trimmed) {
+			ch := trimmed[idx]
+			if ch == '\\' && idx+1 < len(trimmed) {
+				b.WriteByte(trimmed[idx+1])
+				idx += 2
+				continue
+			}
+			if ch == '"' {
+				idx++
+				key = b.String()
+				closed = true
+				break
+			}
+			b.WriteByte(ch)
+			idx++
+		}
+		if !closed {
+			return "", "", false
+		}
+	case '\'':
+		end := strings.IndexByte(trimmed[1:], '\'')
+		if end < 0 {
+			return "", "", false
+		}
+		key = trimmed[1 : 1+end]
+		idx = 1 + end + 1
+	default:
+		for idx < len(trimmed) && isTOMLBareKeyByte(trimmed[idx]) {
+			idx++
+		}
+		if idx == 0 {
+			return "", "", false
+		}
+		key = trimmed[:idx]
+	}
+
+	for idx < len(trimmed) && (trimmed[idx] == ' ' || trimmed[idx] == '\t') {
+		idx++
+	}
+	if idx >= len(trimmed) || trimmed[idx] != '=' {
+		return "", "", false
+	}
+	return key, trimmed[idx+1:], true
+}
+
+func isTOMLBareKeyByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+}
+
+func findTOMLAssignment(s string) int {
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '#':
+			return -1
+		case '=':
+			return i
+		case '"':
+			i++
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		case '\'':
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+func advanceTOMLValueState(s string, multilineQuote *string, bracketDepth *int) {
+	for i := 0; i < len(s); {
+		if *multilineQuote == `"""` {
+			if s[i] == '\\' {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(s[i:], `"""`) {
+				for i+3 < len(s) && s[i+3] == '"' {
+					i++
+				}
+				i += 3
+				*multilineQuote = ""
+				continue
+			}
+			i++
+			continue
+		}
+		if *multilineQuote == "'''" {
+			if strings.HasPrefix(s[i:], "'''") {
+				for i+3 < len(s) && s[i+3] == '\'' {
+					i++
+				}
+				i += 3
+				*multilineQuote = ""
+				continue
+			}
+			i++
+			continue
+		}
+		switch s[i] {
+		case '#':
+			return
+		case '"':
+			if strings.HasPrefix(s[i:], `"""`) {
+				*multilineQuote = `"""`
+				i += 3
+				continue
+			}
+			i++
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		case '\'':
+			if strings.HasPrefix(s[i:], "'''") {
+				*multilineQuote = "'''"
+				i += 3
+				continue
+			}
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		case '[', '{':
+			*bracketDepth++
+			i++
+		case ']', '}':
+			if *bracketDepth > 0 {
+				*bracketDepth--
+			}
+			i++
+		default:
+			i++
+		}
+	}
+}
+
 // finalizeManagedCodexHome executes cleanup after the terminal record is
 // committed, so a failed terminal write can never remove a session home still
 // named by the record.
@@ -278,13 +613,87 @@ func finalizeManagedCodexHome(home *managedCodexHome, record jobstore.Record, cl
 		return cleanup, diagnostics
 	}
 	defer home.close()
-	if cleanup != protocol.CleanupClean || (record.SessionHomeRetained() && strings.TrimSpace(record.BackendSessionID) != "") {
+	if cleanup != protocol.CleanupClean {
+		return cleanup, diagnostics
+	}
+	if home.resumed || (record.SessionHomeRetained() && strings.TrimSpace(record.BackendSessionID) != "") {
+		if err := cleanManagedCodexHomeTransientBloat(home); err != nil {
+			return cleanup, append(diagnostics, "managed Codex home cache cleanup: "+err.Error())
+		}
 		return cleanup, diagnostics
 	}
 	if err := removeManagedCodexHome(home); err != nil {
 		return cleanup, append(diagnostics, "managed Codex home cleanup: "+err.Error())
 	}
 	return cleanup, diagnostics
+}
+
+func cleanManagedCodexHomeTransientBloat(home *managedCodexHome) error {
+	if home == nil || home.parentFD < 0 || home.directoryFD < 0 {
+		return errors.New("managed Codex home identity is unavailable")
+	}
+	if err := verifyManagedCodexHomeIdentity(home); err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range codexTransientBloatEntries {
+		if _, err := removeManagedTransientEntry(home.directoryFD, name); err != nil && !errors.Is(err, unix.ENOENT) {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func removeManagedTransientEntry(parentFD int, name string) (int64, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(parentFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	switch stat.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		return removeManagedRegularFile(parentFD, name)
+	case unix.S_IFDIR:
+		childFD, err := openManagedDirectoryAt(parentFD, name)
+		if err != nil {
+			return 0, err
+		}
+		var childStat unix.Stat_t
+		if err := unix.Fstat(childFD, &childStat); err != nil {
+			_ = unix.Close(childFD)
+			return 0, err
+		}
+		size, sizeErr := managedDirectoryBytes(childFD)
+		if sizeErr != nil {
+			_ = unix.Close(childFD)
+			return 0, sizeErr
+		}
+		if err := unix.Fchmod(childFD, 0o700); err != nil {
+			_ = unix.Close(childFD)
+			return 0, err
+		}
+		if err := removeManagedCodexHomeContents(childFD); err != nil {
+			_ = unix.Close(childFD)
+			return 0, err
+		}
+		var named unix.Stat_t
+		if err := unix.Fstatat(parentFD, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			_ = unix.Close(childFD)
+			return 0, err
+		}
+		if named.Mode&unix.S_IFMT != unix.S_IFDIR || named.Dev != childStat.Dev || named.Ino != childStat.Ino {
+			_ = unix.Close(childFD)
+			return 0, errors.New("managed directory identity changed before removal")
+		}
+		if err := unix.Close(childFD); err != nil {
+			return 0, err
+		}
+		if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil {
+			return 0, err
+		}
+		return size, nil
+	default:
+		return 0, errors.New("entry is not a regular file or directory")
+	}
 }
 
 func removeManagedCodexHome(home *managedCodexHome) error {
@@ -334,14 +743,20 @@ func verifyManagedCodexHomeIdentity(home *managedCodexHome) error {
 }
 
 func removeManagedCodexHomeContents(directoryFD int) error {
-	copyFD, err := unix.Dup(directoryFD)
+	readFD, err := unix.Openat(directoryFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		return err
 	}
-	directory := os.NewFile(uintptr(copyFD), "managed Codex home")
+	directory := os.NewFile(uintptr(readFD), "managed Codex home")
 	entries, readErr := directory.ReadDir(-1)
 	closeErr := directory.Close()
 	if readErr != nil {
+		if errors.Is(readErr, unix.ENOENT) {
+			return nil
+		}
 		return readErr
 	}
 	if closeErr != nil {
@@ -351,11 +766,17 @@ func removeManagedCodexHomeContents(directoryFD int) error {
 		name := entry.Name()
 		var stat unix.Stat_t
 		if err := unix.Fstatat(directoryFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
 			return err
 		}
 		if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
 			childFD, err := unix.Openat(directoryFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 			if err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
 				return err
 			}
 			// Unlinking an entry requires write permission on the directory that
@@ -377,12 +798,12 @@ func removeManagedCodexHomeContents(directoryFD int) error {
 			if closeErr != nil {
 				return closeErr
 			}
-			if err := unix.Unlinkat(directoryFD, name, unix.AT_REMOVEDIR); err != nil {
+			if err := unix.Unlinkat(directoryFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
 				return err
 			}
 			continue
 		}
-		if err := unix.Unlinkat(directoryFD, name, 0); err != nil {
+		if err := unix.Unlinkat(directoryFD, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
 		}
 	}
@@ -469,6 +890,113 @@ func openManagedDirectoryAt(parentFD int, name string) (int, error) {
 	return directoryFD, nil
 }
 
+func managedTransientEntryBytes(parentFD int, name string) (int64, bool, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(parentFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	switch stat.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		return stat.Size, true, nil
+	case unix.S_IFDIR:
+		childFD, err := openManagedDirectoryAt(parentFD, name)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		size, sizeErr := managedDirectoryBytes(childFD)
+		closeErr := unix.Close(childFD)
+		if sizeErr != nil {
+			return 0, false, sizeErr
+		}
+		if closeErr != nil {
+			return 0, false, closeErr
+		}
+		return size, true, nil
+	default:
+		return 0, false, errors.New("entry is not a regular file or directory")
+	}
+}
+
+func readManagedDirectoryEntries(directoryFD int) ([]os.DirEntry, error) {
+	copyFD, err := unix.Dup(directoryFD)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := unix.Seek(copyFD, 0, 0); err != nil {
+		_ = unix.Close(copyFD)
+		return nil, err
+	}
+	directory := os.NewFile(uintptr(copyFD), "managed directory")
+	entries, readErr := directory.ReadDir(-1)
+	closeErr := directory.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return entries, nil
+}
+
+func managedDirectoryBytes(directoryFD int) (int64, error) {
+	copyFD, err := unix.Dup(directoryFD)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := unix.Seek(copyFD, 0, 0); err != nil {
+		_ = unix.Close(copyFD)
+		return 0, err
+	}
+	directory := os.NewFile(uintptr(copyFD), "managed directory")
+	entries, readErr := directory.ReadDir(-1)
+	closeErr := directory.Close()
+	if readErr != nil {
+		return 0, readErr
+	}
+	if closeErr != nil {
+		return 0, closeErr
+	}
+	var total int64
+	for _, entry := range entries {
+		name := entry.Name()
+		var stat unix.Stat_t
+		if err := unix.Fstatat(directoryFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return 0, err
+		}
+		switch stat.Mode & unix.S_IFMT {
+		case unix.S_IFREG:
+			total += stat.Size
+		case unix.S_IFDIR:
+			childFD, err := unix.Openat(directoryFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return 0, err
+			}
+			subBytes, subErr := managedDirectoryBytes(childFD)
+			closeErr := unix.Close(childFD)
+			if subErr != nil {
+				return 0, subErr
+			}
+			if closeErr != nil {
+				return 0, closeErr
+			}
+			total += subBytes
+		}
+	}
+	return total, nil
+}
+
 func managedRegularFileSize(parentFD int, name string) (int64, bool, error) {
 	var stat unix.Stat_t
 	if err := unix.Fstatat(parentFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -552,8 +1080,10 @@ func (s *Server) closeManagedCodexHome(jobID string) {
 func (s *Server) discardManagedCodexHome(jobID string) {
 	home := s.takeManagedCodexHome(jobID)
 	if home != nil {
-		if err := removeManagedCodexHome(home); err != nil {
-			log.Printf("agentbus service: discard managed job state %s: %v", home.path, err)
+		if !home.resumed {
+			if err := removeManagedCodexHome(home); err != nil {
+				log.Printf("agentbus service: discard managed job state %s: %v", home.path, err)
+			}
 		}
 		home.close()
 	}

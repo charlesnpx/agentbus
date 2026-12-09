@@ -20,18 +20,34 @@ live store; inspect a stopped copy with offline tooling.
 
 Agentbus inherits ordinary environment settings and does not create job-private
 build caches or temporary trees. It uses the caller's selected workspace.
-Codex homes are private conversation state; `auth.json` and `config.toml` are
-linked from the daemon's `CODEX_HOME` or `~/.codex` when present. Provider
-state may grow while a conversation is retained.
+Codex homes are private conversation state. When present in the daemon's
+`CODEX_HOME` or `~/.codex`, `auth.json` is symlinked and `config.toml` is
+copied as a `0600` regular file with top-level `model`, `model_provider`, and
+`model_reasoning_effort` stripped so operator defaults do not override per-job
+selection while keeping comments, other top-level settings, and table sections.
+On clean finalization (for both initial and resumed Codex jobs), Agentbus
+removes transient bloat (`plugins`, `cache`, `tmp`, `logs_2.sqlite`,
+`logs_2.sqlite-wal`, `logs_2.sqlite-shm`) from retained homes while preserving
+resume state (`auth.json`, `config.toml`, `sessions/`, `state_*.sqlite`,
+`thread_history_*.sqlite`).
 
-Automatic diagnostic pruning runs once after readiness and every 24 hours by
-default. `serve --prune-interval 0` disables both automatic passes. The
-`agentbus prune` command previews eligible cleanup, and `--apply` removes eligible logs and
-transcripts; job records, request bindings, results, and conversation homes are
+Automatic pruning runs once after readiness and every 24 hours by default.
+`serve --prune-interval 0` disables both automatic passes. The `agentbus prune`
+command previews eligible cleanup, and `--apply` removes:
+
+- expired diagnostic logs and transcripts (`log`, `transcript`),
+- transient Codex cache entries (`plugins`, `cache`, `tmp`, `logs_2.sqlite`,
+  `logs_2.sqlite-wal`, `logs_2.sqlite-shm`) inside inactive clean Codex homes
+  regardless of age (`codex_cache`), and
+- unretained, sessionless, discarded, or orphaned clean Codex session homes
+  past their retention age (`codex_session`).
+
+Job records, request bindings, authoritative results, active or
+cleanup-uncertain homes, and retained non-discarded conversation homes are
 preserved. Completed-job diagnostics expire after seven days and failed,
 canceled, or unknown-job diagnostics after 30 days by default. Retained sessions
 and uncertain process cleanup do not protect diagnostics after local writers
-have retired. Prune marks them unavailable before unlinking, and a later pass
+have retired. Prune marks logs unavailable before unlinking, and a later pass
 retries any incomplete removal.
 
 To reclaim an inactive owned Codex conversation, run
@@ -101,9 +117,11 @@ and inode, and Linux PID namespace before inspecting a recorded process group.
 An absent group in that matching scope establishes clean cleanup even if its
 leader has exited. A group that remains requires the exact live PID, start
 token, and process group before signaling; these checks repeat before escalation.
-Different or unreadable scopes remain uncertain. Startup, resume admission, and
-session disposal can recheck terminal uncertainty as a group exits; this never
-signals a process or changes the execution outcome, result, or request identity.
+Different or unreadable scopes remain uncertain. Startup, `job.get` (and so
+`agentbus status <job-id>`, `agentbus result`, and `agentbus cancel`, which
+read the full record via `job.get`), resume admission, and session disposal can
+recheck terminal uncertainty as a group exits; this never signals a process or
+changes the execution outcome, result, or request identity.
 
 Replacing the Agentbus binary makes a stale daemon finish accepted work and
 exit after active work and admission handling settle; installs do not signal it.
@@ -124,9 +142,13 @@ includes a bounded `diagnostics` entry with the captured byte count and sink
 error; `agentbus transcript` includes the warning and reports `gap: true`.
 The missing raw-log suffix cannot be reconstructed.
 
-Before a job launches, Agentbus checks available space on the state-root
-filesystem. Below 256 MiB it records a low-space diagnostic and still attempts
-the job because this estimate cannot predict the job's exact storage needs.
+During `job.submit`, Agentbus enforces a 64 MiB free-space admission floor on
+the state-root filesystem: new submissions below 64 MiB are rejected with
+`backend_unavailable` while exact idempotent replays of already-admitted
+requests still return their original job. Before a job launches, Agentbus also
+checks available space on the state-root filesystem; below 256 MiB it records a
+low-space diagnostic and still attempts the job because this estimate cannot
+predict the job's exact storage needs.
 There is no automatic cleanup on a write failure. If Agentbus cannot persist a
 final result artifact or its completed job record, the job is failed with
 failure class `storage` and the operating-system error. It does not publish an
@@ -203,8 +225,10 @@ a recorded process group only when its boot, root and applicable PID-namespace
 scope and exact live process identity match. This is the deliberate trade-off
 for preventing duplicate work.
 
-Result artifacts and conversation homes remain until deliberately removed;
-diagnostic pruning does not reclaim provider or tool caches.
+Authoritative result artifacts and retained non-discarded conversation homes
+remain until deliberately discarded; pruning reclaims expired diagnostics,
+transient Codex home caches, and aged unretained, discarded, or orphaned Codex
+homes, not general host build or tool caches.
 
 Downstream pins are recorded in each consumer's own go.mod and are not restated
 here, because a version written into this runbook goes stale without warning.

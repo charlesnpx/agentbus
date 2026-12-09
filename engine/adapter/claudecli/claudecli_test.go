@@ -889,6 +889,150 @@ func TestClaudeAuthenticationAssistantFrameWaitsForErrorResult(t *testing.T) {
 	}
 }
 
+func TestClaudeUsageLimitAndStatusClassification(t *testing.T) {
+	tests := []struct {
+		name      string
+		metadata  map[string]any
+		fallback  string
+		wantClass string
+	}{
+		{
+			name:      "usage_limit_reached code",
+			metadata:  map[string]any{"type": "assistant", "is_api_error_message": true, "error": "usage_limit_reached"},
+			fallback:  "limit reached",
+			wantClass: "usage_limit",
+		},
+		{
+			name:      "http 429 status",
+			metadata:  map[string]any{"type": "error", "error": map[string]any{"status": 429, "message": "too many requests"}},
+			fallback:  "too many requests",
+			wantClass: "usage_limit",
+		},
+		{
+			name:      "http 529 status",
+			metadata:  map[string]any{"type": "error", "error": map[string]any{"status_code": 529, "message": "upstream busy"}},
+			fallback:  "upstream busy",
+			wantClass: "provider_overloaded",
+		},
+		{
+			name:      "hit your limit text",
+			metadata:  map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true},
+			fallback:  "You've hit your limit · resets 5pm (UTC)",
+			wantClass: "usage_limit",
+		},
+		{
+			name:      "5-hour limit text",
+			metadata:  map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true},
+			fallback:  "You have reached your 5-hour limit",
+			wantClass: "usage_limit",
+		},
+		{
+			name:      "five-hour limit text",
+			metadata:  map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true},
+			fallback:  "You reached the five-hour limit for this plan",
+			wantClass: "usage_limit",
+		},
+		{
+			name:      "weekly limit text",
+			metadata:  map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true},
+			fallback:  "You have reached your weekly limit",
+			wantClass: "usage_limit",
+		},
+		{
+			name:      "session limit text",
+			metadata:  map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true},
+			fallback:  "You have reached your session limit",
+			wantClass: "usage_limit",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			evidence, ok := claudeProviderFailure(tt.metadata, tt.fallback)
+			if !ok {
+				t.Fatalf("claudeProviderFailure(%#v, %q) = false, want provider evidence", tt.metadata, tt.fallback)
+			}
+			if evidence.Class != tt.wantClass {
+				t.Fatalf("provider evidence = %+v, want class %q", evidence, tt.wantClass)
+			}
+		})
+	}
+}
+
+func TestClaudeUsageLimitAssistantFrameSurvivesUnexpectedProcessExit(t *testing.T) {
+	const limitMessage = "You've hit your limit · resets 5pm (UTC)"
+	runner := newFakeClaudeRunner(t, func(t *testing.T, proc *fakeClaudeProcess, _ command.ExecSpec) {
+		peer := newClaudePeer(t, proc)
+		peer.handshake()
+		peer.expectUser("quota")
+		peer.write(map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"model": "<synthetic>", "role": "assistant",
+				"content": []any{map[string]any{"type": "text", "text": limitMessage}},
+			},
+			"error": "usage_limit_reached", "is_api_error_message": true,
+		})
+		proc.finish(command.ExitObservation{Exited: true, Code: 1}, errors.New("exit status 1"))
+	})
+
+	session := startFakeClaudeSession(t, engine.SessionOpts{})
+	events, err := turnWithRunner(t, session, engine.TurnInput{Intent: engine.IntentInspect, Prompt: "quota"}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collectEventsWithTimeout(t, events, 2*time.Second)
+	terminals := eventsOfType(got, engine.EventTerminalError)
+	if len(terminals) != 1 {
+		t.Fatalf("terminal events = %#v, want one typed usage_limit failure", terminals)
+	}
+	var failure *engine.ProviderFailureError
+	if !errors.As(terminals[0].Err, &failure) || failure == nil {
+		t.Fatalf("terminal error = %#v, want ProviderFailureError", terminals[0].Err)
+	}
+	if failure.Evidence.Class != "usage_limit" || failure.Evidence.Code != "usage_limit_reached" || failure.Evidence.Message != limitMessage {
+		t.Fatalf("provider evidence = %+v, want usage_limit_reached and the quota message", failure.Evidence)
+	}
+	if terminals[0].Text != limitMessage || strings.Contains(terminals[0].Text, "exit status 1") {
+		t.Fatalf("terminal text = %q, want quota message preserved through unexpected exit", terminals[0].Text)
+	}
+	if containsEventType(got, engine.EventResultMessage) || containsModel(got, "<synthetic>") || containsEvent(got, engine.EventAgentText, limitMessage) {
+		t.Fatalf("events = %#v, must not emit synthetic model or buffered api error as assistant text", got)
+	}
+	finals := eventsOfType(got, engine.EventTurnFinal)
+	if len(finals) != 1 || finals[0].TurnFinal == nil || !finals[0].TurnFinal.ReturnCodeKnown || finals[0].TurnFinal.ReturnCode != 1 || !finals[0].TurnFinal.ExecutionFailed {
+		t.Fatalf("TurnFinal events = %#v, want observed failed exit code 1", finals)
+	}
+}
+
+func TestClaudeUsageLimitAssistantFrameRecoversOnSuccessResult(t *testing.T) {
+	const limitMessage = "You've hit your limit · resets 5pm (UTC)"
+	runner := newFakeClaudeRunner(t, func(t *testing.T, proc *fakeClaudeProcess, _ command.ExecSpec) {
+		peer := newClaudePeer(t, proc)
+		peer.handshake()
+		peer.expectUser("quota")
+		peer.write(map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"model": "<synthetic>", "role": "assistant",
+				"content": []any{map[string]any{"type": "text", "text": limitMessage}},
+			},
+			"error": "usage_limit_reached", "is_api_error_message": true,
+		})
+		peer.emitResult("success", false, "recovered answer")
+	})
+
+	session := startFakeClaudeSession(t, engine.SessionOpts{})
+	events, err := turnWithRunner(t, session, engine.TurnInput{Intent: engine.IntentInspect, Prompt: "quota"}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collectEventsWithTimeout(t, events, 2*time.Second)
+	if containsEventType(got, engine.EventTerminalError) || !containsEvent(got, engine.EventAgentText, limitMessage) || resultText(got) != "recovered answer" {
+		t.Fatalf("events = %#v, want ordinary assistant and result events after successful result", got)
+	}
+}
+
 func TestClaudeAssistantModelObservationReplacesSystemModel(t *testing.T) {
 	runner := newFakeClaudeRunner(t, func(t *testing.T, proc *fakeClaudeProcess, _ command.ExecSpec) {
 		peer := newClaudePeer(t, proc)
