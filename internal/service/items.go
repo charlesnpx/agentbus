@@ -405,10 +405,9 @@ type itemAssembler struct {
 	messageStartedAt time.Time
 	messageTruncated bool
 
-	agentRunActive    bool
-	agentRunTruncated bool
-	lastAgentRun      strings.Builder
-	lastAgentRunOK    bool
+	agentRunActive bool
+	lastAgentRun   strings.Builder
+	lastAgentRunOK bool
 }
 
 func newItemAssembler(run *activeExecution, writer *itemSidecarWriter) *itemAssembler {
@@ -495,52 +494,55 @@ func (assembler *itemAssembler) appendAgentText(text string) {
 	if !assembler.agentRunActive {
 		// A new run supersedes any run retained across an intervening event.
 		assembler.agentRunActive = true
-		assembler.agentRunTruncated = false
 		assembler.lastAgentRun.Reset()
 		assembler.lastAgentRunOK = true
 	}
-	if assembler.agentRunTruncated {
+	if len(text) == 0 {
+		if !assembler.messageActive {
+			assembler.messageActive = true
+			assembler.messageStartedAt = now
+		}
+		assembler.flushMessageIfDue(now)
 		return
 	}
 	capBytes := transcriptItemTextCap
 	if assembler.writer != nil {
 		capBytes = assembler.writer.textCap
 	}
-	if assembler.messageActive && now.Sub(assembler.messageStartedAt) >= assembler.messageFlushInterval() && len(text) > capBytes-assembler.message.Len() {
-		assembler.flushMessageChunk()
-	}
-	if !assembler.messageActive {
-		assembler.messageActive = true
-		assembler.messageStartedAt = now
-	}
-	if len(text) == 0 {
-		assembler.flushMessageIfDue(now)
-		return
-	}
-	remaining := capBytes - assembler.message.Len()
-	if remaining <= 0 {
-		assembler.messageTruncated = true
-		assembler.agentRunTruncated = true
-		assembler.lastAgentRun.Reset()
-		assembler.lastAgentRunOK = false
-		assembler.flushMessageChunk()
-		return
-	}
-	if len(text) <= remaining {
-		assembler.message.WriteString(text)
-		assembler.recordAgentRunText(text)
-		if assembler.message.Len() >= capBytes || now.Sub(assembler.messageStartedAt) >= assembler.messageFlushInterval() {
-			assembler.flushMessageChunk()
+	assembler.recordAgentRunText(text)
+	for len(text) > 0 {
+		if !assembler.messageActive {
+			assembler.messageActive = true
+			assembler.messageStartedAt = now
 		}
-		return
+		remaining := capBytes - assembler.message.Len()
+		if remaining <= 0 {
+			assembler.flushMessageChunk()
+			continue
+		}
+		if len(text) <= remaining {
+			assembler.message.WriteString(text)
+			text = ""
+			if assembler.message.Len() >= capBytes || now.Sub(assembler.messageStartedAt) >= assembler.messageFlushInterval() {
+				assembler.flushMessageChunk()
+			}
+			break
+		}
+		piece, _ := truncateTranscriptText(text, remaining)
+		if len(piece) == 0 {
+			if assembler.message.Len() > 0 {
+				assembler.flushMessageChunk()
+				continue
+			}
+			assembler.message.WriteString(text)
+			assembler.messageTruncated = true
+			assembler.flushMessageChunk()
+			break
+		}
+		assembler.message.WriteString(piece)
+		text = text[len(piece):]
+		assembler.flushMessageChunk()
 	}
-	truncated, _ := truncateTranscriptText(text, remaining)
-	assembler.message.WriteString(truncated)
-	assembler.messageTruncated = true
-	assembler.agentRunTruncated = true
-	assembler.lastAgentRun.Reset()
-	assembler.lastAgentRunOK = false
-	assembler.flushMessageChunk()
 }
 
 func (assembler *itemAssembler) recordAgentRunText(text string) {
@@ -587,7 +589,6 @@ func (assembler *itemAssembler) flushMessage() {
 	}
 	assembler.flushMessageChunk()
 	assembler.agentRunActive = false
-	assembler.agentRunTruncated = false
 }
 
 // appendResultMessage ends an agent-text run. Exact byte equality, including
