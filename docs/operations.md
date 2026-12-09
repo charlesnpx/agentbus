@@ -117,9 +117,11 @@ and inode, and Linux PID namespace before inspecting a recorded process group.
 An absent group in that matching scope establishes clean cleanup even if its
 leader has exited. A group that remains requires the exact live PID, start
 token, and process group before signaling; these checks repeat before escalation.
-Different or unreadable scopes remain uncertain. Startup, resume admission, and
-session disposal can recheck terminal uncertainty as a group exits; this never
-signals a process or changes the execution outcome, result, or request identity.
+Different or unreadable scopes remain uncertain. Startup, `job.get` (and so
+`agentbus status <job-id>`, `agentbus result`, and `agentbus cancel`, which
+read the full record via `job.get`), resume admission, and session disposal can
+recheck terminal uncertainty as a group exits; this never signals a process or
+changes the execution outcome, result, or request identity.
 
 Replacing the Agentbus binary makes a stale daemon finish accepted work and
 exit after active work and admission handling settle; installs do not signal it.

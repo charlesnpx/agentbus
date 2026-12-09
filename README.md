@@ -21,11 +21,12 @@ contract is [docs/protocol.md](docs/protocol.md). See
 ## CLI
 
 ~~~text
-agentbus version [--json]
+agentbus version | --version | -V [--json]
 agentbus --help
 agentbus backends [--json]
 agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]
 agentbus status [<job-id>] [--tag <key=value>] [--state <state>] [--workspace-key <key>] [--limit <n>] [--before <cursor> | --all] [--json]
+agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]
 agentbus transcript <job-id> [--follow] [--kind <kind>] [--since <timestamp>] [--since-ordinal <n>] [--last <n>] [--limit <n>] [--json]
 agentbus result <job-id> [--wait [--wait-timeout <duration>]] [--json]
 agentbus cancel <job-id> [--json]
@@ -50,6 +51,11 @@ agentbus status --all
 
 `job.list` keeps its existing unbounded behavior for client callers that omit
 `limit`; the CLI sends a limit by default. `--all` explicitly omits that limit.
+
+`agentbus wait` blocks until a watched job (selected by job IDs or by
+`--workspace-key` / `--tag`) triggers an event or `--timeout` expires. It exits
+0 on events or normal timeout, printing a stateless `cursor=` token for the next
+wait call, or emitting the `job.wait` response with `--json`.
 
 `result --wait` observes the job with `job.get` until it becomes terminal or
 the observation timeout expires. The default timeout is 30m. Expiry exits 16;
