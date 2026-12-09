@@ -32,6 +32,7 @@ const (
 	defaultMaxJobsPerBackend = 12
 	defaultMaxQueued         = 64
 	oversizedWriteTimeout    = time.Second
+	defaultWaitPollInterval  = 5 * time.Second
 )
 
 var (
@@ -211,6 +212,11 @@ type Server struct {
 	handlerWG   sync.WaitGroup
 	quietChange chan struct{}
 
+	waitersMu        sync.Mutex
+	waitersCh        chan struct{}
+	waitPollInterval time.Duration
+	waitNowFn        func() time.Time
+
 	mu                 sync.Mutex
 	lastActivity       time.Time
 	executablePath     string
@@ -316,6 +322,8 @@ func New(cfg Config) (*Server, error) {
 		readyHook:         cfg.ReadyHook,
 		lastActivity:      time.Now().UTC(),
 		quietChange:       make(chan struct{}, 1),
+		waitersCh:         make(chan struct{}),
+		waitPollInterval:  defaultWaitPollInterval,
 	}, nil
 }
 
@@ -513,6 +521,7 @@ func (s *Server) startShutdown(lifecycle *serveLifecycle, onlyIfQuiet bool) bool
 		go s.finishShutdown(lifecycle)
 	})
 	s.admissionMu.Unlock()
+	s.notifyWaiters()
 	return true
 }
 
@@ -572,6 +581,35 @@ func (s *Server) notifyQuietChange() {
 	case s.quietChange <- struct{}{}:
 	default:
 	}
+}
+
+func (s *Server) isDraining() bool {
+	s.admissionMu.Lock()
+	draining := s.draining
+	s.admissionMu.Unlock()
+	return draining
+}
+
+func (s *Server) waitersChannel() <-chan struct{} {
+	s.waitersMu.Lock()
+	if s.waitersCh == nil {
+		s.waitersCh = make(chan struct{})
+	}
+	ch := s.waitersCh
+	s.waitersMu.Unlock()
+	return ch
+}
+
+func (s *Server) notifyWaiters() {
+	if s == nil {
+		return
+	}
+	s.waitersMu.Lock()
+	if s.waitersCh != nil {
+		close(s.waitersCh)
+		s.waitersCh = make(chan struct{})
+	}
+	s.waitersMu.Unlock()
 }
 
 func waitForChannel(ctx context.Context, done <-chan struct{}) error {

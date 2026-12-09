@@ -29,6 +29,19 @@ type InvocationSelection = protocol.InvocationSelection
 type JobListParams = protocol.JobListParams
 type JobListResult = protocol.JobListResult
 type JobSummaryWire = protocol.JobSummaryWire
+type JobWaitParams = protocol.JobWaitParams
+type JobWaitResult = protocol.JobWaitResult
+type WaitEventKind = protocol.WaitEventKind
+type WaitEventWire = protocol.WaitEventWire
+
+const (
+	WaitEventFinished      = protocol.WaitEventFinished
+	WaitEventProcessGone   = protocol.WaitEventProcessGone
+	WaitEventQuiet         = protocol.WaitEventQuiet
+	WaitEventQueuedTooLong = protocol.WaitEventQueuedTooLong
+	WaitEventFirstCheck    = protocol.WaitEventFirstCheck
+)
+
 type JobTranscriptParams = protocol.JobTranscriptParams
 type JobTranscriptResult = protocol.JobTranscriptResult
 type ArtifactsPruneParams = protocol.ArtifactsPruneParams

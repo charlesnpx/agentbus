@@ -21,11 +21,13 @@ const (
 	MethodArtifactsPrune = "artifacts.prune"
 	// MethodJobSteer submits one in-flight instruction to an active steerable job.
 	MethodJobSteer = "job.steer"
+	// MethodJobWait blocks until a matching job event occurs or the timeout elapses.
+	MethodJobWait = "job.wait"
 )
 
 // The protocol error codes are the only codes protocol.hello, backend.inspect,
-// job.submit, job.get, job.list, job.transcript, job.cancel, job.steer,
-// artifacts.prune, and session.discard may produce.
+// job.submit, job.get, job.list, job.wait, job.transcript, job.cancel,
+// job.steer, artifacts.prune, and session.discard may produce.
 const (
 	ErrorUnauthorized          = "unauthorized"
 	ErrorVersionMismatch       = "protocol_version_mismatch"
@@ -326,6 +328,65 @@ type JobListResult struct {
 	Jobs       []JobSummaryWire `json:"jobs"`
 	Truncated  bool             `json:"truncated,omitempty"`
 	NextCursor string           `json:"nextCursor,omitempty"`
+}
+
+// WaitEventKind identifies the condition reported by job.wait.
+type WaitEventKind string
+
+const (
+	WaitEventFinished      WaitEventKind = "finished"
+	WaitEventProcessGone   WaitEventKind = "process_gone"
+	WaitEventQuiet         WaitEventKind = "quiet"
+	WaitEventQueuedTooLong WaitEventKind = "queued_too_long"
+	WaitEventFirstCheck    WaitEventKind = "first_check"
+)
+
+// Valid reports whether kind is one of the protocol v4 wait event kinds.
+func (kind WaitEventKind) Valid() bool {
+	switch kind {
+	case WaitEventFinished,
+		WaitEventProcessGone,
+		WaitEventQuiet,
+		WaitEventQueuedTooLong,
+		WaitEventFirstCheck:
+		return true
+	default:
+		return false
+	}
+}
+
+// JobWaitParams selects jobs to watch and thresholds for job.wait.
+type JobWaitParams struct {
+	JobIDs            []string          `json:"jobIds,omitempty"`
+	WorkspaceKey      string            `json:"workspaceKey,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
+	Cursor            string            `json:"cursor,omitempty"`
+	IgnoreFinished    bool              `json:"ignoreFinished,omitempty"`
+	TimeoutMS         int64             `json:"timeoutMs"`
+	QuietAfterMS      int64             `json:"quietAfterMs,omitempty"`
+	QueuedAfterMS     int64             `json:"queuedAfterMs,omitempty"`
+	FirstCheckAfterMS int64             `json:"firstCheckAfterMs,omitempty"`
+}
+
+// WaitEventWire describes one event emitted by job.wait.
+type WaitEventWire struct {
+	Event          WaitEventKind     `json:"event"`
+	JobID          string            `json:"jobId"`
+	Backend        string            `json:"backend"`
+	State          PublicState       `json:"state"`
+	Liveness       Liveness          `json:"liveness,omitempty"`
+	Tags           map[string]string `json:"tags,omitempty"`
+	QueuedAt       time.Time         `json:"queuedAt"`
+	StartedAt      *time.Time        `json:"startedAt,omitempty"`
+	LastActivityAt *time.Time        `json:"lastActivityAt,omitempty"`
+	FinishedAt     *time.Time        `json:"finishedAt,omitempty"`
+}
+
+// JobWaitResult is the response to job.wait.
+type JobWaitResult struct {
+	Events   []WaitEventWire `json:"events"`
+	Cursor   string          `json:"cursor"`
+	TimedOut bool            `json:"timedOut"`
 }
 
 // JobTranscriptParams selects a stateless view of one job's captured

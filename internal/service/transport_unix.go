@@ -28,20 +28,60 @@ import (
 type connection struct {
 	server *Server
 	conn   net.Conn
+	ctx    context.Context
 	hello  bool
+}
+
+func (c *connection) context() context.Context {
+	if c != nil && c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
 }
 
 func (c *connection) serve() {
 	defer c.conn.Close()
-	scanner := bufio.NewScanner(c.conn)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	defer cancelConn()
+	c.ctx = connCtx
+
+	type scannedFrame struct {
+		line []byte
+		err  error
+	}
+	frames := make(chan scannedFrame)
+	go func() {
+		defer close(frames)
+		defer cancelConn()
+		scanner := bufio.NewScanner(c.conn)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			frames <- scannedFrame{line: append([]byte(nil), line...)}
+		}
+		if err := scanner.Err(); err != nil {
+			frames <- scannedFrame{err: err}
+		}
+	}()
+
+	for frame := range frames {
+		if frame.err != nil {
+			message := "JSON-RPC connection read failed"
+			if errors.Is(frame.err, bufio.ErrTooLong) {
+				message = "JSON-RPC request frame exceeded 4194304 byte limit"
+			}
+			_ = c.writeOversizedRequestResponse(protocol.Response{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   protocol.NewError(protocol.ErrorInvalidTaskSpec, message, protocol.ErrorData{}),
+			})
+			break
 		}
 		var request protocol.Request
-		if err := json.Unmarshal(line, &request); err != nil {
+		if err := json.Unmarshal(frame.line, &request); err != nil {
 			_ = c.writeResponse(protocol.Response{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
@@ -75,17 +115,6 @@ func (c *connection) serve() {
 			c.server.endRequest()
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		message := "JSON-RPC connection read failed"
-		if errors.Is(err, bufio.ErrTooLong) {
-			message = "JSON-RPC request frame exceeded 4194304 byte limit"
-		}
-		_ = c.writeOversizedRequestResponse(protocol.Response{
-			JSONRPC: "2.0",
-			ID:      json.RawMessage("null"),
-			Error:   protocol.NewError(protocol.ErrorInvalidTaskSpec, message, protocol.ErrorData{}),
-		})
-	}
 }
 
 func (c *connection) writeOversizedRequestResponse(response protocol.Response) error {
@@ -101,7 +130,7 @@ func (c *connection) writeOversizedRequestResponse(response protocol.Response) e
 }
 
 func requiresRequestID(method string) bool {
-	return method == protocol.MethodHello || method == protocol.MethodBackendInspect || method == protocol.MethodArtifactsPrune || method == protocol.MethodSessionDiscard
+	return method == protocol.MethodHello || method == protocol.MethodBackendInspect || method == protocol.MethodArtifactsPrune || method == protocol.MethodSessionDiscard || method == protocol.MethodJobWait
 }
 
 func (c *connection) writeResponse(response protocol.Response) error {
@@ -128,6 +157,10 @@ type requestOutcome struct {
 }
 
 func (s *Server) handle(connection *connection, request protocol.Request) requestOutcome {
+	return s.enrichUnknownFieldOutcome(s.dispatch(connection, request))
+}
+
+func (s *Server) dispatch(connection *connection, request protocol.Request) requestOutcome {
 	if request.JSONRPC != "2.0" || request.Method == "" {
 		return requestOutcome{err: protocol.NewError(protocol.ErrorInvalidTaskSpec, "invalid JSON-RPC request", protocol.ErrorData{})}
 	}
@@ -146,6 +179,8 @@ func (s *Server) handle(connection *connection, request protocol.Request) reques
 		return s.handleJobGet(request.Params)
 	case protocol.MethodJobList:
 		return s.handleJobList(request.Params)
+	case protocol.MethodJobWait:
+		return s.handleJobWait(connection.context(), request.Params)
 	case protocol.MethodJobTranscript:
 		return s.handleJobTranscript(request.Params)
 	case protocol.MethodJobCancel:
@@ -161,6 +196,19 @@ func (s *Server) handle(connection *connection, request protocol.Request) reques
 	default:
 		return requestOutcome{err: protocol.NewError(protocol.ErrorMethodNotFound, "method not found", protocol.ErrorData{})}
 	}
+}
+
+func (s *Server) enrichUnknownFieldOutcome(outcome requestOutcome) requestOutcome {
+	if outcome.err == nil || outcome.err.Data.Code != protocol.ErrorInvalidTaskSpec {
+		return outcome
+	}
+	if !strings.Contains(outcome.err.Message, "unknown field") || strings.Contains(outcome.err.Message, "client/daemon version skew") {
+		return outcome
+	}
+	enriched := *outcome.err
+	enriched.Message = fmt.Sprintf("%s (daemon release %s, protocol %d; client/daemon version skew)", enriched.Message, releaseName(s.release), ProtocolVersion)
+	outcome.err = &enriched
+	return outcome
 }
 
 func (s *Server) handleHello(connection *connection, raw json.RawMessage) requestOutcome {
