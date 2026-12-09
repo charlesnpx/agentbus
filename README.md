@@ -87,9 +87,11 @@ up to 64 additional jobs waiting. These are starting values, not measured
 optima. Set positive integer limits with `agentbus serve`; zero is rejected.
 The values apply when a daemon starts and do not change an already serving daemon.
 When the waiting queue is full, a new job.submit is rejected with
-`queue_full` (CLI exit code 19). A matching deduplicated request does not use
-another queue entry. Job execution timeouts begin when a job gets a slot;
-`queuedAt` and `startedAt` show its wait and execution start.
+`queue_full` (CLI exit code 19). New submissions are also rejected with
+`backend_unavailable` when the state-root filesystem has less than 64 MiB free.
+A matching deduplicated request does not use another queue entry and still
+succeeds below the free-space floor. Job execution timeouts begin when a job
+gets a slot; `queuedAt` and `startedAt` show its wait and execution start.
 For a queued job, `status <job-id>` prints its position among jobs for the
 same backend and the current backend and total running limits. `status --json`
 with a job ID includes the same optional `queue` projection as `job.get`.
@@ -127,20 +129,29 @@ Set `AGENTBUS_NO_AUTOSTART=1` to prevent client commands from starting a daemon;
 empty or `0` enables normal autostart, and other values are invalid. An explicit
 `agentbus serve` still works.
 
-Automatic diagnostic pruning runs after readiness and every 24 hours by
-default; `serve --prune-interval 0` disables it. `agentbus prune` previews
-eligible logs and transcript files, and `--apply` removes them. Completed-job
-diagnostics default to seven days and other terminal diagnostics to 30 days.
-Prune preserves results, request bindings, job records, and conversation homes.
+Automatic pruning runs after readiness and every 24 hours by default;
+`serve --prune-interval 0` disables it. `agentbus prune` previews eligible
+cleanup, and `--apply` removes expired logs and transcripts (`log`,
+`transcript`), transient Codex home caches (`codex_cache`), and aged
+unretained, discarded, or orphaned clean Codex homes (`codex_session`).
+Completed-job diagnostics default to seven days and other terminal diagnostics
+to 30 days. Prune preserves authoritative results, request bindings, job
+records, active or cleanup-uncertain homes, and retained non-discarded
+conversation homes.
 
 Codex conversation homes are private to the root job and reused by its
-continuations. A completed job requires `retainSession` and a provider session
-ID for continuation; unsuccessful jobs with a session ID are retained. Agentbus
-refuses a continuation while any job in the lineage is active or has uncertain
-cleanup. `agentbus session discard <job-id>` permanently revokes continuation
-for the whole inactive Codex conversation, including retained descendants, then
-removes its owned home. It leaves job history and results intact. Retained homes
-can contain substantial provider-managed data and are never pruned by age.
+continuations. When present in the operator Codex home, `auth.json` is
+symlinked and `config.toml` is copied as a `0600` regular file with top-level
+`model`, `model_provider`, and `model_reasoning_effort` stripped. Clean
+finalization (including resumed Codex jobs) removes transient Codex bloat
+(`plugins`, `cache`, `tmp`, `logs_2.sqlite*`) from retained homes while keeping
+resume state intact. A completed job requires `retainSession` and a provider
+session ID for continuation; unsuccessful jobs with a session ID are retained.
+Agentbus refuses a continuation while any job in the lineage is active or has
+uncertain cleanup. `agentbus session discard <job-id>` permanently revokes
+continuation for the whole inactive Codex conversation, including retained
+descendants, then removes its owned home. It leaves job history and results
+intact. Retained non-discarded homes are never removed by age.
 
 Every task supplies an `inspect` or `edit` intent. Inspect asks the provider
 not to edit project source or configuration; it may use ordinary build and

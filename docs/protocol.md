@@ -60,7 +60,7 @@ Agentbus errors. The stable data.code values are:
 | unauthorized | Hello was omitted or its token was invalid. |
 | protocol_version_mismatch | The hello request used another major version. serverProtocolVersion identifies the server version. |
 | method_not_found | The requested method is not part of the version-4 surface. |
-| backend_unavailable | The daemon cannot use the requested backend or its job store. |
+| backend_unavailable | The daemon cannot use the requested backend or its job store, or state-root free space is below the 64 MiB admission floor for a new job. |
 | invalid_task_spec | Parameters, identity, task specification, or inline schema are invalid. |
 | queue_full | The new submission would exceed the daemon's bounded waiting queue. |
 | unknown_job | No job has the requested jobId. |
@@ -185,9 +185,12 @@ starts at execution-slot acquisition and includes a possible correction.
 `workspaceKey` and `requestId` are nonempty UTF-8 tokens of at most 256 bytes
 without whitespace or controls. Agentbus canonicalizes the exact submitted
 TaskSpec and binds its hash to this pair. It resolves a matching binding before
-filesystem, backend, queue, and resume availability checks. A conflicting replay
-returns `invalid_task_spec` with the original `jobId` and changes nothing.
-Omitted and explicitly supplied defaults have different canonical requests.
+filesystem, free-space, backend, queue, and resume availability checks. A
+conflicting replay returns `invalid_task_spec` with the original `jobId` and
+changes nothing. For a new request, if available space on the state-root
+filesystem is below 64 MiB, `job.submit` rejects admission with
+`backend_unavailable`. Omitted and explicitly supplied defaults have different
+canonical requests.
 
 `resumeJobId` names a prior job with a recorded provider session. A resumed
 Codex job uses the root conversation home under
@@ -423,11 +426,23 @@ The result contains `wouldRemove` and `wouldRemoveBytes` for a dry run,
 `removed` and `removedBytes` for an apply pass, and `skipped` entries with a
 job ID and reason. The corresponding `wouldRemoveCount`, `removedCount`, and
 `skippedCount` cover the full pass. Each detail list is limited to 128 entries;
-`detailsTruncated` is true when entries were omitted. Diagnostic pruning
-preserves durable records, request bindings, results, and conversation homes.
-Retained sessions and uncertain process cleanup do not prevent pruning after
-local capture writers have retired. Automatic passes run after readiness and
-every 24 hours unless `serve --prune-interval 0` disables them.
+`detailsTruncated` is true when entries were omitted. Each `PruneItem` sets
+`kind` to one of:
+
+- `log`: expired stdout/stderr log sidecar.
+- `transcript`: expired transcript item sidecar.
+- `codex_cache`: transient Codex home entry (`plugins`, `cache`, `tmp`,
+  `logs_2.sqlite`, `logs_2.sqlite-wal`, `logs_2.sqlite-shm`) inside an inactive
+  clean Codex home, eligible regardless of retention age.
+- `codex_session`: unretained, sessionless, discarded, or orphaned clean Codex
+  home directory past the retention threshold.
+
+Pruning preserves durable records, request bindings, authoritative results,
+active or cleanup-uncertain Codex homes, and retained non-discarded
+conversation homes. Retained sessions and uncertain process cleanup do not
+prevent log/transcript pruning after local capture writers have retired.
+Automatic passes run after readiness and every 24 hours unless
+`serve --prune-interval 0` disables them.
 
 ## session.discard
 

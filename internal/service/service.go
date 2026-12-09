@@ -82,8 +82,8 @@ type Config struct {
 	Backends        []engine.Backend
 	BackendDefaults map[string]BackendDefaults
 
-	// CodexAuthHome selects the operator home from which auth.json and
-	// config.toml are linked into a managed per-job CODEX_HOME.
+	// CodexAuthHome selects the operator home from which auth.json is linked
+	// and a sanitized config.toml is copied into a managed per-job CODEX_HOME.
 	CodexAuthHome string
 
 	IdleTimeout       time.Duration
@@ -197,10 +197,13 @@ type Server struct {
 	// beforeSocketStateFlockHook lets the stale-replacement regression test
 	// establish that a loser encounters the winner's held flock before release.
 	beforeSocketStateFlockHook func(*os.File)
-	// Test seams for the revocation transaction and the post-commit removal window.
+	// Test seams for the revocation transaction, post-commit removal window,
+	// mid-pass prune synchronization, and state-root free-space checks.
 	discardSessionCommit func(*jobstore.Store, string) (jobstore.Record, error)
 	beforeDiscardRemoval func()
 	afterDiscardHomeOpen func()
+	beforePruneCodexHome func(jobID string)
+	stateRootFreeSpaceFn func(string) (uint64, error)
 
 	clients    atomic.Int64
 	accepting  atomic.Int64

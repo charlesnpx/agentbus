@@ -41,6 +41,10 @@ type managedCodexHome struct {
 	directoryFD int
 	dev         uint64
 	ino         uint64
+	// resumed marks a pinned handle to an existing root conversation home shared
+	// by a continuation job. Finalization cleans only transient bloat and never
+	// removes the root home directory itself.
+	resumed bool
 }
 
 func (home *managedCodexHome) close() {
@@ -612,7 +616,7 @@ func finalizeManagedCodexHome(home *managedCodexHome, record jobstore.Record, cl
 	if cleanup != protocol.CleanupClean {
 		return cleanup, diagnostics
 	}
-	if record.SessionHomeRetained() && strings.TrimSpace(record.BackendSessionID) != "" {
+	if home.resumed || (record.SessionHomeRetained() && strings.TrimSpace(record.BackendSessionID) != "") {
 		if err := cleanManagedCodexHomeTransientBloat(home); err != nil {
 			return cleanup, append(diagnostics, "managed Codex home cache cleanup: "+err.Error())
 		}
@@ -760,11 +764,17 @@ func removeManagedCodexHomeContents(directoryFD int) error {
 		name := entry.Name()
 		var stat unix.Stat_t
 		if err := unix.Fstatat(directoryFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
 			return err
 		}
 		if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
 			childFD, err := unix.Openat(directoryFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 			if err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
 				return err
 			}
 			// Unlinking an entry requires write permission on the directory that
@@ -786,12 +796,12 @@ func removeManagedCodexHomeContents(directoryFD int) error {
 			if closeErr != nil {
 				return closeErr
 			}
-			if err := unix.Unlinkat(directoryFD, name, unix.AT_REMOVEDIR); err != nil {
+			if err := unix.Unlinkat(directoryFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
 				return err
 			}
 			continue
 		}
-		if err := unix.Unlinkat(directoryFD, name, 0); err != nil {
+		if err := unix.Unlinkat(directoryFD, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
 		}
 	}
@@ -1068,8 +1078,10 @@ func (s *Server) closeManagedCodexHome(jobID string) {
 func (s *Server) discardManagedCodexHome(jobID string) {
 	home := s.takeManagedCodexHome(jobID)
 	if home != nil {
-		if err := removeManagedCodexHome(home); err != nil {
-			log.Printf("agentbus service: discard managed job state %s: %v", home.path, err)
+		if !home.resumed {
+			if err := removeManagedCodexHome(home); err != nil {
+				log.Printf("agentbus service: discard managed job state %s: %v", home.path, err)
+			}
 		}
 		home.close()
 	}

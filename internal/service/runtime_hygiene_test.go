@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/charlesnpx/agentbus/engine"
@@ -322,15 +324,170 @@ func TestCodexFinalizeBloatDiagnosticIsNonFatal(t *testing.T) {
 	}
 }
 
+func TestCodexResumedJobFinalizesTransientBloatAndPreservesRootHome(t *testing.T) {
+	var rootHome, resumedHome string
+	backend := &executionFakeBackend{name: "codex"}
+	backend.start = func(_ context.Context, opts engine.SessionOpts) (engine.Session, error) {
+		rootHome = opts.EnvOverlay["CODEX_HOME"]
+		if err := os.MkdirAll(filepath.Join(rootHome, "sessions"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rootHome, "sessions", "turn1.jsonl"), []byte("turn1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &executionFakeSession{
+			turn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
+				input.OnProcessStart(engine.ProcessRef{PID: 4201, PGID: 4201, StartTime: "root-token"}, 0)
+				return executionEvents(
+					engine.Event{Type: engine.EventResultMessage, Text: "root result"},
+					engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{BackendSessionID: "thread-shared"}},
+				), nil
+			},
+		}, nil
+	}
+	backend.resume = func(_ context.Context, sessionID string, opts engine.SessionOpts) (engine.Session, error) {
+		resumedHome = opts.EnvOverlay["CODEX_HOME"]
+		if sessionID != "thread-shared" {
+			t.Fatalf("resume sessionID = %q, want thread-shared", sessionID)
+		}
+		for _, rel := range []string{
+			"plugins/github/index.js",
+			"cache/models.json",
+			"tmp/scratch.txt",
+			"logs_2.sqlite",
+			"logs_2.sqlite-wal",
+			"logs_2.sqlite-shm",
+		} {
+			full := filepath.Join(resumedHome, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("bloat"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(resumedHome, "sessions", "turn2.jsonl"), []byte("turn2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(resumedHome, "state_5.sqlite"), []byte("state"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &executionFakeSession{
+			turn: func(_ context.Context, input engine.TurnInput) (<-chan engine.Event, error) {
+				input.OnProcessStart(engine.ProcessRef{PID: 4202, PGID: 4202, StartTime: "resume-token"}, 0)
+				return executionEvents(
+					engine.Event{Type: engine.EventResultMessage, Text: "resumed result"},
+					engine.Event{Type: engine.EventTurnFinal, TurnFinal: &engine.TurnFinalObservation{BackendSessionID: "thread-shared"}},
+				), nil
+			},
+		}, nil
+	}
+
+	server := newTestServer(t, t.TempDir(), Config{
+		Backends:      []engine.Backend{backend},
+		CodexAuthHome: filepath.Join(t.TempDir(), "missing-auth-home"),
+	})
+	store, err := server.ensureJobStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootParams := submissionParams("resume-finalize", "root", "codex", t.TempDir(), "first turn")
+	rootParams.TaskSpec.RetainSession = true
+	rootSubmitted := submitResultForTest(t, submitForTest(t, server, rootParams))
+	rootRecord, err := store.Get(rootSubmitted.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runExecution(t, server, rootRecord)
+
+	// Resume without RetainSession: child finalization must clean transient bloat
+	// without deleting the shared root conversation home.
+	childParams := submissionParams("resume-finalize", "child", "codex", t.TempDir(), "second turn")
+	childParams.TaskSpec.ResumeJobID = rootRecord.JobID
+	childParams.TaskSpec.RetainSession = false
+	childSubmitted := submitResultForTest(t, submitForTest(t, server, childParams))
+	childRecord, err := store.Get(childSubmitted.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runExecution(t, server, childRecord)
+
+	if resumedHome != rootHome {
+		t.Fatalf("resumedHome = %q, want rootHome %q", resumedHome, rootHome)
+	}
+	for _, removed := range codexTransientBloatEntries {
+		if _, err := os.Lstat(filepath.Join(rootHome, removed)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("resumed finalization left transient entry %s: %v", removed, err)
+		}
+	}
+	for _, preserved := range []string{"sessions/turn1.jsonl", "sessions/turn2.jsonl", "state_5.sqlite"} {
+		if _, err := os.Stat(filepath.Join(rootHome, preserved)); err != nil {
+			t.Errorf("resumed finalization removed essential file %s: %v", preserved, err)
+		}
+	}
+
+	// Verify another continuation from the root is still accepted.
+	nextParams := submissionParams("resume-finalize", "grandchild", "codex", t.TempDir(), "third turn")
+	nextParams.TaskSpec.ResumeJobID = rootRecord.JobID
+	nextSubmitted := submitResultForTest(t, submitForTest(t, server, nextParams))
+	if nextSubmitted.State != protocol.PublicStateQueued {
+		t.Fatalf("follow-up resume after child finalization = %+v, want queued", nextSubmitted)
+	}
+}
+
+func TestCodexRemoveContentsToleratesConcurrentENOENT(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{})
+	layout := codexLayout(server.stateRoot)
+	home, err := createManagedCodexHome(layout, "job_concurrent_enoent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer home.close()
+
+	for i := range 20 {
+		sub := filepath.Join(home.path, fmt.Sprintf("dir-%02d", i))
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "file.txt"), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home.path, fmt.Sprintf("top-%02d.txt", i)), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- removeManagedCodexHomeContents(home.directoryFD)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent removeManagedCodexHomeContents failed: %v", err)
+		}
+	}
+	entries, err := os.ReadDir(home.path)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("remaining entries after concurrent removal = %d, err=%v", len(entries), err)
+	}
+}
+
 func TestLowDiskSpaceRejectsNewSubmitAndAllowsReplay(t *testing.T) {
 	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "codex"}}})
-	t.Cleanup(func() { server.setStateRootFreeSpaceFn(nil) })
 
 	// Start with sufficient free space so job A is admitted.
 	var availableBytes uint64 = minAdmissionFreeSpaceBytes
-	server.setStateRootFreeSpaceFn(func(string) (uint64, error) {
+	server.stateRootFreeSpaceFn = func(string) (uint64, error) {
 		return availableBytes, nil
-	})
+	}
 
 	cwd := t.TempDir()
 	firstParams := submissionParams("low-space", "req-existing", "codex", cwd, "first task")
