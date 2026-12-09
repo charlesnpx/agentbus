@@ -197,7 +197,8 @@ func printCommandHelp(out io.Writer, command string) {
 		fmt.Fprintln(out, "Usage: agentbus backends [--json]")
 	case "serve":
 		fmt.Fprintln(out, "Usage: agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]")
-		fmt.Fprintln(out, "Automatic diagnostic retention runs after readiness and every 24h; --prune-interval 0 disables it.")
+		fmt.Fprintln(out, "Automatic pruning of expired diagnostics, transient Codex caches, and aged unretained or discarded Codex homes runs after readiness and every 24h; --prune-interval 0 disables it.")
+		fmt.Fprintln(out, "New job.submit requests are rejected with backend_unavailable when the state-root filesystem has less than 64 MiB free.")
 	case "status":
 		fmt.Fprintln(out, "Usage: agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]")
 	case "transcript":
@@ -209,7 +210,7 @@ func printCommandHelp(out io.Writer, command string) {
 		fmt.Fprintln(out, "Usage: agentbus cancel <job-id> [--json]")
 	case "prune":
 		fmt.Fprintln(out, "Usage: agentbus prune [--apply] [--successful-older-than 168h] [--failed-older-than 720h] [--json]")
-		fmt.Fprintln(out, "Preview or remove expired diagnostics; results, job history, and conversation homes are preserved.")
+		fmt.Fprintln(out, "Preview or remove expired diagnostics (log, transcript), transient Codex home caches (codex_cache), and aged unretained, discarded, or orphaned Codex homes (codex_session); results, job history, and retained conversation homes are preserved.")
 	case "steer":
 		fmt.Fprintln(out, "Usage: agentbus steer <job-id> --request-id <messageId> --message-file <path|-> [--json]")
 	case "session":
@@ -285,7 +286,7 @@ func (a *app) runServe(ctx context.Context, args []string, errOut io.Writer) int
 	maxJobs := fs.Int("max-jobs", 12, "maximum concurrent jobs across all backends (positive integer)")
 	maxJobsPerBackend := fs.Int("max-jobs-per-backend", 12, "maximum concurrent jobs per backend (positive integer)")
 	maxQueued := fs.Int("max-queued", 64, "maximum waiting jobs before submissions are rejected (positive integer)")
-	pruneInterval := fs.Duration("prune-interval", 24*time.Hour, "diagnostic retention interval (default 24h; 0 disables automatic pruning)")
+	pruneInterval := fs.Duration("prune-interval", 24*time.Hour, "automatic prune interval for expired diagnostics and Codex session cleanup (default 24h; 0 disables automatic pruning)")
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
 	}

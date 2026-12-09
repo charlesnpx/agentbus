@@ -126,15 +126,11 @@ func (s *Server) pruneArtifacts(store *jobstore.Store, dryRun bool, successfulAg
 	if err != nil {
 		return protocol.ArtifactsPruneResult{}, err
 	}
-	protected, err := s.protectedCodexHomesIfPresent(store, root)
-	if err != nil {
-		return protocol.ArtifactsPruneResult{}, err
-	}
-	result, err := s.pruneArtifactRecordsWithProtected(store, root, records, protected, dryRun, successfulAge, failedAge)
+	result, err := s.pruneArtifactRecords(store, root, records, dryRun, successfulAge, failedAge)
 	if err != nil {
 		return result, err
 	}
-	s.pruneOrphanCodexHomes(store, root, protected, dryRun, failedAge, &result)
+	s.pruneOrphanCodexHomes(store, root, dryRun, failedAge, &result)
 	return result, nil
 }
 
@@ -156,10 +152,6 @@ func (s *Server) automaticPrunePass(ctx context.Context, store *jobstore.Store) 
 	if err != nil {
 		return protocol.ArtifactsPruneResult{}, fmt.Errorf("evaluate state root: %w", err)
 	}
-	protected, err := s.protectedCodexHomesIfPresent(store, root)
-	if err != nil {
-		return protocol.ArtifactsPruneResult{}, err
-	}
 	result := emptyPruneResult(false, defaultSuccessfulPruneAge, defaultFailedPruneAge)
 	after := ""
 	for {
@@ -170,14 +162,14 @@ func (s *Server) automaticPrunePass(ctx context.Context, store *jobstore.Store) 
 		if err != nil {
 			return result, err
 		}
-		page, err := s.pruneArtifactRecordsWithProtected(store, root, records, protected, false, defaultSuccessfulPruneAge, defaultFailedPruneAge)
+		page, err := s.pruneArtifactRecords(store, root, records, false, defaultSuccessfulPruneAge, defaultFailedPruneAge)
 		if err != nil {
 			return result, err
 		}
 		mergePruneDetails(&result, page)
 		result.RemovedBytes += page.RemovedBytes
 		if !more {
-			s.pruneOrphanCodexHomes(store, root, protected, false, defaultFailedPruneAge, &result)
+			s.pruneOrphanCodexHomes(store, root, false, defaultFailedPruneAge, &result)
 			return result, nil
 		}
 		after = next
@@ -185,14 +177,6 @@ func (s *Server) automaticPrunePass(ctx context.Context, store *jobstore.Store) 
 }
 
 func (s *Server) pruneArtifactRecords(store *jobstore.Store, root string, records []jobstore.Record, dryRun bool, successfulAge, failedAge time.Duration) (protocol.ArtifactsPruneResult, error) {
-	protected, err := s.protectedCodexHomesIfPresent(store, root)
-	if err != nil {
-		return protocol.ArtifactsPruneResult{}, err
-	}
-	return s.pruneArtifactRecordsWithProtected(store, root, records, protected, dryRun, successfulAge, failedAge)
-}
-
-func (s *Server) pruneArtifactRecordsWithProtected(store *jobstore.Store, root string, records []jobstore.Record, protectedCodexHomes map[string]bool, dryRun bool, successfulAge, failedAge time.Duration) (protocol.ArtifactsPruneResult, error) {
 	result := emptyPruneResult(dryRun, successfulAge, failedAge)
 	logsFD, logsErr := openExistingManagedDirectory(root, "artifacts", "logs")
 	if logsErr == nil {
@@ -200,21 +184,11 @@ func (s *Server) pruneArtifactRecordsWithProtected(store *jobstore.Store, root s
 	} else {
 		logsFD = -1
 	}
-	resultsFD, resultsErr := openExistingManagedDirectory(root, "artifacts", "results")
-	if resultsErr == nil {
-		defer unix.Close(resultsFD)
-	} else {
-		resultsFD = -1
-	}
 	codexFD, codexErr := openExistingManagedDirectory(root, "sessions", "codex")
 	if codexErr == nil {
 		defer unix.Close(codexFD)
 	} else {
 		codexFD = -1
-	}
-	resultAge := failedAge
-	if successfulAge > resultAge {
-		resultAge = successfulAge
 	}
 	now := time.Now().UTC()
 	for _, record := range records {
@@ -237,20 +211,14 @@ func (s *Server) pruneArtifactRecordsWithProtected(store *jobstore.Store, root s
 		}
 		pastRetentionThreshold := !now.Before(record.FinishedAt.Add(threshold))
 
-		if !protectedCodexHomes[record.JobID] {
-			if codexFD >= 0 {
-				if pastRetentionThreshold && codexHomeEligibleForRemoval(record) {
-					s.pruneCodexSessionDir(root, codexFD, record.JobID, dryRun, &result)
-				} else {
-					s.pruneCodexHomeCache(root, codexFD, record.JobID, dryRun, &result)
-				}
-			} else if codexErr != nil && !errors.Is(codexErr, unix.ENOENT) && record.Backend == "codex" {
-				addPruneSkip(&result, protocol.PruneSkip{
-					JobID:  record.JobID,
-					Path:   filepath.Join(root, "sessions", "codex"),
-					Reason: "open owned Codex sessions directory: " + codexErr.Error(),
-				})
-			}
+		if codexFD >= 0 {
+			s.pruneCodexHomeForJob(store, root, codexFD, record.JobID, now, successfulAge, failedAge, dryRun, &result)
+		} else if codexErr != nil && !errors.Is(codexErr, unix.ENOENT) && record.Backend == "codex" {
+			addPruneSkip(&result, protocol.PruneSkip{
+				JobID:  record.JobID,
+				Path:   filepath.Join(root, "sessions", "codex"),
+				Reason: "open owned Codex sessions directory: " + codexErr.Error(),
+			})
 		}
 
 		if !pastRetentionThreshold {
@@ -273,18 +241,6 @@ func (s *Server) pruneArtifactRecordsWithProtected(store *jobstore.Store, root s
 				Path:   filepath.Join(root, "artifacts", "logs"),
 				Reason: "open owned log directory: " + logsErr.Error(),
 			})
-		}
-
-		if !now.Before(record.FinishedAt.Add(resultAge)) {
-			if resultsFD >= 0 {
-				s.pruneJobResult(root, resultsFD, record, dryRun, &result)
-			} else if resultsErr != nil && !errors.Is(resultsErr, unix.ENOENT) {
-				addPruneSkip(&result, protocol.PruneSkip{
-					JobID:  record.JobID,
-					Path:   filepath.Join(root, "artifacts", "results"),
-					Reason: "open owned result directory: " + resultsErr.Error(),
-				})
-			}
 		}
 	}
 	return result, nil
@@ -416,38 +372,6 @@ func (s *Server) pruneJobLogs(store *jobstore.Store, root string, logsFD int, re
 	}
 }
 
-func (s *Server) pruneJobResult(root string, resultsFD int, record jobstore.Record, dryRun bool, result *protocol.ArtifactsPruneResult) {
-	resultPath, err := engine.ResultPathForLayout(engine.WorkspaceLayout{Results: filepath.Join(root, "artifacts", "results")}, record.JobID)
-	if err != nil {
-		addPruneSkip(result, protocol.PruneSkip{JobID: record.JobID, Reason: "invalid job result identity: " + err.Error()})
-		return
-	}
-	name := filepath.Base(resultPath)
-	size, filePresent, statErr := managedRegularFileSize(resultsFD, name)
-	if errors.Is(statErr, unix.ENOENT) || (!filePresent && statErr == nil) {
-		return
-	}
-	if statErr != nil {
-		addPruneSkip(result, protocol.PruneSkip{JobID: record.JobID, Path: resultPath, Reason: statErr.Error()})
-		return
-	}
-	if dryRun {
-		addPruneItem(result, protocol.PruneItem{JobID: record.JobID, Kind: "result", Path: resultPath, Bytes: size}, true)
-		result.WouldRemoveBytes += size
-		return
-	}
-	removedBytes, removeErr := removeManagedRegularFile(resultsFD, name)
-	if errors.Is(removeErr, unix.ENOENT) {
-		return
-	}
-	if removeErr != nil {
-		addPruneSkip(result, protocol.PruneSkip{JobID: record.JobID, Path: resultPath, Reason: removeErr.Error()})
-		return
-	}
-	addPruneItem(result, protocol.PruneItem{JobID: record.JobID, Kind: "result", Path: resultPath, Bytes: removedBytes}, false)
-	result.RemovedBytes += removedBytes
-}
-
 func codexHomeEligibleForRemoval(record jobstore.Record) bool {
 	if record.Cleanup != protocol.CleanupClean {
 		return false
@@ -458,54 +382,98 @@ func codexHomeEligibleForRemoval(record jobstore.Record) bool {
 	return !record.SessionHomeRetained() || strings.TrimSpace(record.BackendSessionID) == ""
 }
 
-func (s *Server) protectedCodexHomesIfPresent(store *jobstore.Store, root string) (map[string]bool, error) {
-	codexFD, err := openExistingManagedDirectory(root, "sessions", "codex")
-	if err != nil {
-		return nil, nil
+// pruneCodexHomeForJob serializes Codex home inspection and deletion against
+// resume admission and session disposal so a conversation resumed mid-pass
+// cannot have its active home cleaned or removed.
+func (s *Server) pruneCodexHomeForJob(store *jobstore.Store, root string, codexFD int, jobID string, now time.Time, successfulAge, failedAge time.Duration, dryRun bool, result *protocol.ArtifactsPruneResult) {
+	if jobID == "" || filepath.Base(jobID) != jobID || jobID == "." || jobID == ".." {
+		return
 	}
-	_ = unix.Close(codexFD)
-	return s.protectedCodexHomes(store)
+	var stat unix.Stat_t
+	if err := unix.Fstatat(codexFD, jobID, &stat, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+		return
+	}
+	if s.beforePruneCodexHome != nil {
+		s.beforePruneCodexHome(jobID)
+	}
+	s.discardMu.Lock()
+	defer s.discardMu.Unlock()
+	s.submissionMu.Lock()
+	defer s.submissionMu.Unlock()
+
+	protected, latest, exists, err := s.isCodexHomeProtectedLocked(store, jobID)
+	if err != nil {
+		addPruneSkip(result, protocol.PruneSkip{
+			JobID:  jobID,
+			Path:   filepath.Join(root, "sessions", "codex", jobID),
+			Reason: "inspect Codex lineage: " + err.Error(),
+		})
+		return
+	}
+	if protected || !exists || !latest.State.IsTerminal() || latest.FinishedAt == nil {
+		return
+	}
+	threshold := failedAge
+	if latest.State == protocol.PublicStateCompleted {
+		threshold = successfulAge
+	}
+	pastRetentionThreshold := !now.Before(latest.FinishedAt.Add(threshold))
+	if pastRetentionThreshold && codexHomeEligibleForRemoval(latest) {
+		s.pruneCodexSessionDir(root, codexFD, jobID, dryRun, result)
+		return
+	}
+	s.pruneCodexHomeCache(root, codexFD, jobID, dryRun, result)
 }
 
-func (s *Server) protectedCodexHomes(store *jobstore.Store) (map[string]bool, error) {
+// isCodexHomeProtectedLocked checks whether jobID's owned Codex home is in use
+// or protected by cleanup uncertainty. Caller holds discardMu and submissionMu.
+func (s *Server) isCodexHomeProtectedLocked(store *jobstore.Store, jobID string) (bool, jobstore.Record, bool, error) {
 	records, active, err := s.lineageSnapshot(store)
 	if err != nil {
-		return nil, err
+		return false, jobstore.Record{}, false, err
 	}
-	protected := make(map[string]bool)
-	for id := range active {
-		protected[id] = true
+	latest, exists := records[jobID]
+	if active[jobID] {
+		return true, latest, exists, nil
 	}
 	s.codexHomesMu.Lock()
-	for id := range s.managedCodexHomes {
-		protected[id] = true
+	for id, home := range s.managedCodexHomes {
+		if id == jobID || (home != nil && home.name == jobID) {
+			s.codexHomesMu.Unlock()
+			return true, latest, exists, nil
+		}
 	}
 	s.codexHomesMu.Unlock()
 
 	for _, record := range records {
-		if !record.State.IsTerminal() || record.Starting || active[record.JobID] || record.Cleanup != protocol.CleanupClean {
-			protected[record.JobID] = true
-			seen := map[string]bool{record.JobID: true}
-			current := record
-			for {
-				spec, err := taskSpecFromRecord(current)
-				if err != nil || spec.ResumeJobID == "" {
-					break
-				}
-				if seen[spec.ResumeJobID] {
-					break
-				}
-				seen[spec.ResumeJobID] = true
-				protected[spec.ResumeJobID] = true
-				parent, ok := records[spec.ResumeJobID]
-				if !ok {
-					break
-				}
-				current = parent
+		if record.State.IsTerminal() && !record.Starting && !active[record.JobID] && record.Cleanup == protocol.CleanupClean {
+			continue
+		}
+		if record.JobID == jobID {
+			return true, latest, exists, nil
+		}
+		seen := map[string]bool{record.JobID: true}
+		current := record
+		for {
+			spec, err := taskSpecFromRecord(current)
+			if err != nil || spec.ResumeJobID == "" {
+				break
 			}
+			if spec.ResumeJobID == jobID {
+				return true, latest, exists, nil
+			}
+			if seen[spec.ResumeJobID] {
+				break
+			}
+			seen[spec.ResumeJobID] = true
+			parent, ok := records[spec.ResumeJobID]
+			if !ok {
+				break
+			}
+			current = parent
 		}
 	}
-	return protected, nil
+	return false, latest, exists, nil
 }
 
 func (s *Server) pruneCodexHomeCache(root string, codexFD int, jobID string, dryRun bool, result *protocol.ArtifactsPruneResult) {
@@ -614,7 +582,7 @@ func pruneOpenedCodexSessionDir(codexFD int, jobID, homePath string, homeFD int,
 	result.RemovedBytes += size
 }
 
-func (s *Server) pruneOrphanCodexHomes(store *jobstore.Store, root string, protectedCodexHomes map[string]bool, dryRun bool, orphanAge time.Duration, result *protocol.ArtifactsPruneResult) {
+func (s *Server) pruneOrphanCodexHomes(store *jobstore.Store, root string, dryRun bool, orphanAge time.Duration, result *protocol.ArtifactsPruneResult) {
 	codexFD, codexErr := openExistingManagedDirectory(root, "sessions", "codex")
 	if codexErr != nil {
 		return
@@ -634,40 +602,57 @@ func (s *Server) pruneOrphanCodexHomes(store *jobstore.Store, root string, prote
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
-		if protectedCodexHomes[name] || s.activeExecution(name) != nil {
-			continue
-		}
 		if _, err := store.Get(name); err == nil {
 			continue
 		} else if !errors.Is(err, jobstore.ErrNotFound) {
 			continue
 		}
-		homePath := filepath.Join(root, "sessions", "codex", name)
-		homeFD, err := openManagedDirectoryAt(codexFD, name)
-		if errors.Is(err, unix.ENOENT) {
-			continue
-		}
-		if err != nil {
-			addPruneSkip(result, protocol.PruneSkip{JobID: name, Path: homePath, Reason: err.Error()})
-			continue
-		}
-		modTime, statErr := managedFDModTime(homeFD)
-		if statErr != nil {
-			_ = unix.Close(homeFD)
-			addPruneSkip(result, protocol.PruneSkip{JobID: name, Path: homePath, Reason: statErr.Error()})
-			continue
-		}
-		if now.Before(modTime.Add(orphanAge)) {
-			_ = unix.Close(homeFD)
-			addPruneSkip(result, protocol.PruneSkip{
-				JobID:  name,
-				Path:   homePath,
-				Reason: fmt.Sprintf("orphaned codex session is younger than the %s retention threshold", orphanAge),
-			})
-			continue
-		}
-		pruneOpenedCodexSessionDir(codexFD, name, homePath, homeFD, dryRun, result)
+		s.pruneOrphanCodexHome(store, root, codexFD, name, now, orphanAge, dryRun, result)
 	}
+}
+
+func (s *Server) pruneOrphanCodexHome(store *jobstore.Store, root string, codexFD int, name string, now time.Time, orphanAge time.Duration, dryRun bool, result *protocol.ArtifactsPruneResult) {
+	if s.beforePruneCodexHome != nil {
+		s.beforePruneCodexHome(name)
+	}
+	s.discardMu.Lock()
+	defer s.discardMu.Unlock()
+	s.submissionMu.Lock()
+	defer s.submissionMu.Unlock()
+
+	homePath := filepath.Join(root, "sessions", "codex", name)
+	protected, _, exists, err := s.isCodexHomeProtectedLocked(store, name)
+	if err != nil {
+		addPruneSkip(result, protocol.PruneSkip{JobID: name, Path: homePath, Reason: "inspect Codex lineage: " + err.Error()})
+		return
+	}
+	if protected || exists {
+		return
+	}
+	homeFD, err := openManagedDirectoryAt(codexFD, name)
+	if errors.Is(err, unix.ENOENT) {
+		return
+	}
+	if err != nil {
+		addPruneSkip(result, protocol.PruneSkip{JobID: name, Path: homePath, Reason: err.Error()})
+		return
+	}
+	modTime, statErr := managedFDModTime(homeFD)
+	if statErr != nil {
+		_ = unix.Close(homeFD)
+		addPruneSkip(result, protocol.PruneSkip{JobID: name, Path: homePath, Reason: statErr.Error()})
+		return
+	}
+	if now.Before(modTime.Add(orphanAge)) {
+		_ = unix.Close(homeFD)
+		addPruneSkip(result, protocol.PruneSkip{
+			JobID:  name,
+			Path:   homePath,
+			Reason: fmt.Sprintf("orphaned codex session is younger than the %s retention threshold", orphanAge),
+		})
+		return
+	}
+	pruneOpenedCodexSessionDir(codexFD, name, homePath, homeFD, dryRun, result)
 }
 
 func managedFDModTime(fd int) (time.Time, error) {

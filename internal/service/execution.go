@@ -817,7 +817,10 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 	if record.Backend == "codex" {
 		layout := codexLayout(s.stateRoot)
 		if resumeTarget != nil {
-			codexHome, err := s.resumeCodexHome(store, *resumeTarget)
+			codexHome, managed, err := s.resumeCodexHome(store, *resumeTarget)
+			if managed != nil {
+				s.rememberManagedCodexHome(record.JobID, managed)
+			}
 			if err != nil {
 				s.recordExecutionFailure(store, record, protocol.CleanupClean, protocol.FailureClassInternal, fmt.Errorf("prepare resumed Codex home: %w", err), nil)
 				return
@@ -990,24 +993,24 @@ func resumeTargetForExecution(store *jobstore.Store, spec protocol.TaskSpec) (*j
 	return &target, nil
 }
 
-// resumeCodexHome returns the exact CODEX_HOME at the root of a resume
+// resumeCodexHome opens and pins the exact CODEX_HOME at the root of a resume
 // lineage: that is where the backend thread actually lives. It intentionally
 // never creates a replacement, because a missing thread home must fail the new
 // job rather than making a fresh thread look like a resume.
-func (s *Server) resumeCodexHome(store *jobstore.Store, source jobstore.Record) (string, error) {
+func (s *Server) resumeCodexHome(store *jobstore.Store, source jobstore.Record) (string, *managedCodexHome, error) {
 	threadSource, err := resumeThreadSource(store, source)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if threadSource.JobID == "" || filepath.Base(threadSource.JobID) != threadSource.JobID || threadSource.CWD == "" {
-		return "", errors.New("resume target has no valid managed Codex home identity")
+		return "", nil, errors.New("resume target has no valid managed Codex home identity")
 	}
 	home, err := openExistingManagedCodexHome(codexLayout(s.stateRoot), threadSource.JobID)
 	if err != nil {
-		return "", fmt.Errorf("inspect source Codex home: %w", err)
+		return "", nil, fmt.Errorf("inspect source Codex home: %w", err)
 	}
-	defer home.close()
-	return home.path, nil
+	home.resumed = true
+	return home.path, home, nil
 }
 
 // resumeThreadSource follows persisted resumeJobId links to the job that
@@ -1620,33 +1623,12 @@ func (err *insufficientDiskSpaceError) Error() string {
 	return fmt.Sprintf("insufficient state-root free space: %d bytes available, minimum required is %d bytes", err.available, err.required)
 }
 
-var (
-	stateRootFreeSpaceFnMu sync.RWMutex
-	stateRootFreeSpaceFns  = make(map[*Server]func(string) (uint64, error))
-)
-
-func (s *Server) setStateRootFreeSpaceFn(fn func(string) (uint64, error)) {
-	if s == nil {
-		return
-	}
-	stateRootFreeSpaceFnMu.Lock()
-	defer stateRootFreeSpaceFnMu.Unlock()
-	if fn == nil {
-		delete(stateRootFreeSpaceFns, s)
-		return
-	}
-	stateRootFreeSpaceFns[s] = fn
-}
-
 func (s *Server) stateRootAvailableBytes() (uint64, error) {
 	if s == nil {
 		return 0, errors.New("nil service server")
 	}
-	stateRootFreeSpaceFnMu.RLock()
-	fn := stateRootFreeSpaceFns[s]
-	stateRootFreeSpaceFnMu.RUnlock()
-	if fn != nil {
-		return fn(s.stateRoot)
+	if s.stateRootFreeSpaceFn != nil {
+		return s.stateRootFreeSpaceFn(s.stateRoot)
 	}
 	return statfsAvailableBytes(s.stateRoot)
 }
