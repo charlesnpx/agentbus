@@ -20,13 +20,15 @@ import (
 type jobWaitCursor struct {
 	Finished       []string         `json:"f,omitempty"`
 	FirstChecked   []string         `json:"c,omitempty"`
+	QueuedNotified []string         `json:"l,omitempty"`
 	QuietCheckedAt map[string]int64 `json:"q,omitempty"`
 }
 
 func encodeJobWaitCursor(cursor jobWaitCursor) string {
 	normalized := jobWaitCursor{
-		Finished:     uniqueSortedStrings(cursor.Finished),
-		FirstChecked: uniqueSortedStrings(cursor.FirstChecked),
+		Finished:       uniqueSortedStrings(cursor.Finished),
+		FirstChecked:   uniqueSortedStrings(cursor.FirstChecked),
+		QueuedNotified: uniqueSortedStrings(cursor.QueuedNotified),
 	}
 	if len(cursor.QuietCheckedAt) > 0 {
 		normalized.QuietCheckedAt = cursor.QuietCheckedAt
@@ -50,6 +52,7 @@ func decodeJobWaitCursor(value string) (jobWaitCursor, error) {
 	}
 	cursor.Finished = uniqueSortedStrings(cursor.Finished)
 	cursor.FirstChecked = uniqueSortedStrings(cursor.FirstChecked)
+	cursor.QueuedNotified = uniqueSortedStrings(cursor.QueuedNotified)
 	return cursor, nil
 }
 
@@ -182,6 +185,7 @@ func (s *Server) handleJobWait(ctx context.Context, raw json.RawMessage) request
 			return *errOutcome
 		}
 
+		pruneQueuedNotifiedInPlace(candidates, &cursor)
 		events, nextWakeup := s.evaluateWaitCandidates(candidates, params, cursor, now)
 		if len(events) > 0 {
 			s.finalizeWaitCursor(store, candidates, events, &cursor, now)
@@ -193,7 +197,7 @@ func (s *Server) handleJobWait(ctx context.Context, raw json.RawMessage) request
 		}
 
 		if !now.Before(requestDeadline) {
-			s.pruneWaitQuietCursor(store, candidates, &cursor)
+			s.pruneWaitCursor(store, candidates, &cursor)
 			return requestOutcome{result: protocol.JobWaitResult{
 				Events:   []protocol.WaitEventWire{},
 				Cursor:   encodeJobWaitCursor(cursor),
@@ -298,6 +302,7 @@ func cloneTagsFromSpec(spec protocol.TaskSpec) map[string]string {
 func (s *Server) evaluateWaitCandidates(candidates []waitCandidate, params protocol.JobWaitParams, cursor jobWaitCursor, now time.Time) ([]protocol.WaitEventWire, time.Time) {
 	finishedSet := stringSet(cursor.Finished)
 	firstCheckedSet := stringSet(cursor.FirstChecked)
+	queuedNotifiedSet := stringSet(cursor.QueuedNotified)
 
 	quietAfter := time.Duration(params.QuietAfterMS) * time.Millisecond
 	queuedAfter := time.Duration(params.QueuedAfterMS) * time.Millisecond
@@ -365,7 +370,7 @@ func (s *Server) evaluateWaitCandidates(candidates []waitCandidate, params proto
 			}
 			continue
 		}
-		if state == protocol.PublicStateRunning && liveness != "" && liveness != protocol.LivenessAlive {
+		if state == protocol.PublicStateRunning && liveness == protocol.LivenessGone {
 			events = append(events, makeEvent(protocol.WaitEventProcessGone))
 			continue
 		}
@@ -376,8 +381,8 @@ func (s *Server) evaluateWaitCandidates(candidates []waitCandidate, params proto
 			if lastActivityAt != nil && !lastActivityAt.IsZero() {
 				baseline = *lastActivityAt
 			}
-			if checkedUnix, ok := cursor.QuietCheckedAt[record.JobID]; ok {
-				checkedAt := time.Unix(checkedUnix, 0).UTC()
+			if checkedMS, ok := cursor.QuietCheckedAt[record.JobID]; ok {
+				checkedAt := time.UnixMilli(checkedMS).UTC()
 				if checkedAt.After(baseline) {
 					baseline = checkedAt
 				}
@@ -390,7 +395,7 @@ func (s *Server) evaluateWaitCandidates(candidates []waitCandidate, params proto
 		}
 
 		// 4) queued_too_long
-		if queuedAfter > 0 && state == protocol.PublicStateQueued {
+		if queuedAfter > 0 && state == protocol.PublicStateQueued && !queuedNotifiedSet[record.JobID] {
 			if now.Sub(record.CreatedAt) > queuedAfter {
 				events = append(events, makeEvent(protocol.WaitEventQueuedTooLong))
 				continue
@@ -426,44 +431,74 @@ func (s *Server) finalizeWaitCursor(store *jobstore.Store, candidates []waitCand
 			}
 		case protocol.WaitEventFirstCheck:
 			cursor.FirstChecked = append(cursor.FirstChecked, ev.JobID)
+		case protocol.WaitEventQueuedTooLong:
+			cursor.QueuedNotified = append(cursor.QueuedNotified, ev.JobID)
 		case protocol.WaitEventQuiet:
 			if cursor.QuietCheckedAt == nil {
 				cursor.QuietCheckedAt = make(map[string]int64)
 			}
-			cursor.QuietCheckedAt[ev.JobID] = now.Unix()
+			cursor.QuietCheckedAt[ev.JobID] = now.UnixMilli()
 		}
 	}
 	cursor.Finished = uniqueSortedStrings(cursor.Finished)
 	cursor.FirstChecked = uniqueSortedStrings(cursor.FirstChecked)
-	s.pruneWaitQuietCursor(store, candidates, cursor)
+	cursor.QueuedNotified = uniqueSortedStrings(cursor.QueuedNotified)
+	s.pruneWaitCursor(store, candidates, cursor)
 }
 
-func (s *Server) pruneWaitQuietCursor(store *jobstore.Store, candidates []waitCandidate, cursor *jobWaitCursor) {
-	if len(cursor.QuietCheckedAt) == 0 {
+func (s *Server) pruneWaitCursor(store *jobstore.Store, candidates []waitCandidate, cursor *jobWaitCursor) {
+	if len(cursor.QuietCheckedAt) == 0 && len(cursor.QueuedNotified) == 0 {
 		return
 	}
 	byID := make(map[string]jobstore.Record, len(candidates))
 	for _, candidate := range candidates {
 		byID[candidate.record.JobID] = candidate.record
 	}
-	for jobID := range cursor.QuietCheckedAt {
-		record, ok := byID[jobID]
-		if !ok {
-			loaded, err := store.Get(jobID)
-			if err != nil {
-				if errors.Is(err, jobstore.ErrNotFound) {
-					delete(cursor.QuietCheckedAt, jobID)
-				}
-				continue
-			}
-			record = loaded
+	lookup := func(jobID string) (jobstore.Record, bool, error) {
+		if record, ok := byID[jobID]; ok {
+			return record, true, nil
 		}
-		if projectedState(record).IsTerminal() {
+		loaded, err := store.Get(jobID)
+		if err != nil {
+			if errors.Is(err, jobstore.ErrNotFound) {
+				return jobstore.Record{}, false, nil
+			}
+			return jobstore.Record{}, false, err
+		}
+		byID[jobID] = loaded
+		return loaded, true, nil
+	}
+
+	for jobID := range cursor.QuietCheckedAt {
+		record, exists, err := lookup(jobID)
+		if err != nil {
+			continue
+		}
+		if !exists || projectedState(record).IsTerminal() {
 			delete(cursor.QuietCheckedAt, jobID)
 		}
 	}
 	if len(cursor.QuietCheckedAt) == 0 {
 		cursor.QuietCheckedAt = nil
+	}
+
+	if len(cursor.QueuedNotified) > 0 {
+		kept := cursor.QueuedNotified[:0]
+		for _, jobID := range cursor.QueuedNotified {
+			record, exists, err := lookup(jobID)
+			if err != nil {
+				kept = append(kept, jobID)
+				continue
+			}
+			if exists && projectedState(record) == protocol.PublicStateQueued {
+				kept = append(kept, jobID)
+			}
+		}
+		if len(kept) == 0 {
+			cursor.QueuedNotified = nil
+		} else {
+			cursor.QueuedNotified = kept
+		}
 	}
 }
 
@@ -476,4 +511,26 @@ func stringSet(values []string) map[string]bool {
 		set[value] = true
 	}
 	return set
+}
+
+func pruneQueuedNotifiedInPlace(candidates []waitCandidate, cursor *jobWaitCursor) {
+	if len(cursor.QueuedNotified) == 0 {
+		return
+	}
+	byID := make(map[string]protocol.PublicState, len(candidates))
+	for _, candidate := range candidates {
+		byID[candidate.record.JobID] = projectedState(candidate.record)
+	}
+	kept := cursor.QueuedNotified[:0]
+	for _, jobID := range cursor.QueuedNotified {
+		if state, ok := byID[jobID]; ok && state != protocol.PublicStateQueued {
+			continue
+		}
+		kept = append(kept, jobID)
+	}
+	if len(kept) == 0 {
+		cursor.QueuedNotified = nil
+	} else {
+		cursor.QueuedNotified = kept
+	}
 }

@@ -206,11 +206,12 @@ type Server struct {
 	accepting  atomic.Int64
 	activeJobs atomic.Int64
 
-	admissionMu sync.Mutex
-	draining    bool
-	handlers    int
-	handlerWG   sync.WaitGroup
-	quietChange chan struct{}
+	admissionMu  sync.Mutex
+	draining     bool
+	handlers     int
+	waitHandlers int
+	handlerWG    sync.WaitGroup
+	quietChange  chan struct{}
 
 	waitersMu        sync.Mutex
 	waitersCh        chan struct{}
@@ -571,6 +572,28 @@ func (s *Server) beginRequest() bool {
 func (s *Server) endRequest() {
 	s.admissionMu.Lock()
 	s.handlers--
+	s.handlerWG.Done()
+	s.admissionMu.Unlock()
+	s.notifyQuietChange()
+}
+
+// beginWaitRequest tracks blocked job.wait handlers separately from s.handlers
+// so stale-binary quiet drains do not stall on long-lived waiters while still
+// waiting on handlerWG for each waiter to return daemon_draining cleanly.
+func (s *Server) beginWaitRequest() bool {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if s.draining {
+		return false
+	}
+	s.waitHandlers++
+	s.handlerWG.Add(1)
+	return true
+}
+
+func (s *Server) endWaitRequest() {
+	s.admissionMu.Lock()
+	s.waitHandlers--
 	s.handlerWG.Done()
 	s.admissionMu.Unlock()
 	s.notifyQuietChange()
