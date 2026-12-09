@@ -1,6 +1,7 @@
 package jobstore
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -482,4 +483,288 @@ func closeTestStore(t *testing.T, store *Store) {
 
 func testTaskSpec(value string) []byte {
 	return []byte(`{"prompt":` + strconv.Quote(value) + `}`)
+}
+
+func TestSequenceAssignmentAndMonotonicity(t *testing.T) {
+	store := newTestStore(t)
+	defer closeTestStore(t, store)
+
+	key1 := RequestKey{WorkspaceKey: "ws-seq", RequestID: "req-1"}
+	key2 := RequestKey{WorkspaceKey: "ws-seq", RequestID: "req-2"}
+	rec1, _, err := store.SubmitTx(key1, testTaskSpec("one"), func(string) (Record, error) {
+		return Record{Backend: "codex"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, _, err := store.SubmitTx(key2, testTaskSpec("two"), func(string) (Record, error) {
+		return Record{Backend: "codex"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec1.Seq == 0 || rec2.Seq <= rec1.Seq {
+		t.Fatalf("seqs = (%d, %d), want strictly increasing >= 1", rec1.Seq, rec2.Seq)
+	}
+	if rec1.TerminalSeq != 0 || rec2.TerminalSeq != 0 {
+		t.Fatalf("non-terminal terminalSeqs = (%d, %d), want (0, 0)", rec1.TerminalSeq, rec2.TerminalSeq)
+	}
+
+	replayed, dedup, err := store.SubmitTx(key1, testTaskSpec("one"), func(string) (Record, error) {
+		t.Fatal("replay invoked factory")
+		return Record{}, nil
+	})
+	if err != nil || !dedup || replayed.Seq != rec1.Seq {
+		t.Fatalf("replay = (%+v, dedup=%t, err=%v), want seq=%d", replayed, dedup, err, rec1.Seq)
+	}
+
+	// Terminate in reverse submission order to verify TerminalSeq is independent of Seq.
+	term2, err := store.MarkTerminal(rec2.JobID, TerminalUpdate{
+		State:   protocol.PublicStateCompleted,
+		Cleanup: protocol.CleanupClean,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	term1, err := store.MarkTerminal(rec1.JobID, TerminalUpdate{
+		State:   protocol.PublicStateCanceled,
+		Cleanup: protocol.CleanupClean,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if term2.Seq != rec2.Seq || term1.Seq != rec1.Seq {
+		t.Fatalf("Seq changed on terminal transition: got (%d, %d), want (%d, %d)", term1.Seq, term2.Seq, rec1.Seq, rec2.Seq)
+	}
+	if term2.TerminalSeq == 0 || term1.TerminalSeq <= term2.TerminalSeq {
+		t.Fatalf("terminalSeqs = (job2:%d, job1:%d), want strictly increasing >= 1", term2.TerminalSeq, term1.TerminalSeq)
+	}
+
+	invalid := rec1
+	invalid.State = protocol.PublicStateRunning
+	invalid.TerminalSeq = 1
+	if err := validateRecord(invalid); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("validateRecord(non-terminal with terminalSeq) = %v, want ErrInvalid", err)
+	}
+}
+
+func TestOpenBackfillsLegacyRecordSequences(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+	submitAt := func(reqID string) Record {
+		rec, _, err := store.SubmitTx(
+			RequestKey{WorkspaceKey: "ws-legacy", RequestID: reqID},
+			testTaskSpec(reqID),
+			func(string) (Record, error) { return Record{Backend: "codex"}, nil },
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	recOldTerm := submitAt("req-old-term")
+	recNewTerm := submitAt("req-new-term")
+	recQueued := submitAt("req-queued")
+	recExisting := submitAt("req-existing")
+
+	if _, err := store.MarkTerminal(recOldTerm.JobID, TerminalUpdate{
+		State:      protocol.PublicStateCompleted,
+		Cleanup:    protocol.CleanupClean,
+		FinishedAt: t0.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MarkTerminal(recNewTerm.JobID, TerminalUpdate{
+		State:      protocol.PublicStateCompleted,
+		Cleanup:    protocol.CleanupClean,
+		FinishedAt: t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a pre-upgrade store where legacy records have zero sequences and
+	// bucket sequences lag behind an existing seeded record.
+	db, err := bolt.Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		requests := tx.Bucket(bucketRequests)
+		jobs := tx.Bucket(bucketJobs)
+		if err := requests.SetSequence(0); err != nil {
+			return err
+		}
+		if err := jobs.SetSequence(0); err != nil {
+			return err
+		}
+		rewrite := func(id string, mutate func(*Record)) error {
+			var rec Record
+			if err := json.Unmarshal(jobs.Get([]byte(id)), &rec); err != nil {
+				return err
+			}
+			mutate(&rec)
+			raw, err := json.Marshal(rec)
+			if err != nil {
+				return err
+			}
+			return jobs.Put([]byte(id), raw)
+		}
+		if err := rewrite(recOldTerm.JobID, func(r *Record) {
+			r.CreatedAt = t0.Add(2 * time.Second)
+			r.Seq = 0
+			r.TerminalSeq = 0
+		}); err != nil {
+			return err
+		}
+		if err := rewrite(recNewTerm.JobID, func(r *Record) {
+			r.CreatedAt = t0.Add(1 * time.Second)
+			r.Seq = 0
+			r.TerminalSeq = 0
+		}); err != nil {
+			return err
+		}
+		if err := rewrite(recQueued.JobID, func(r *Record) {
+			r.CreatedAt = t0.Add(3 * time.Second)
+			r.Seq = 0
+			r.TerminalSeq = 0
+		}); err != nil {
+			return err
+		}
+		return rewrite(recExisting.JobID, func(r *Record) {
+			r.CreatedAt = t0
+			r.Seq = 10
+			r.TerminalSeq = 0
+		})
+	})
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestStore(t, reopened)
+
+	gotExisting, err := reopened.Get(recExisting.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNewTerm, err := reopened.Get(recNewTerm.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotOldTerm, err := reopened.Get(recOldTerm.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotQueued, err := reopened.Get(recQueued.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if gotExisting.Seq != 10 {
+		t.Fatalf("existing seq = %d, want 10", gotExisting.Seq)
+	}
+	// Backfilled Seq follows CreatedAt ascending above maxSeq (10): recNewTerm (t0+1s)=11, recOldTerm (t0+2s)=12, recQueued (t0+3s)=13.
+	if gotNewTerm.Seq != 11 || gotOldTerm.Seq != 12 || gotQueued.Seq != 13 {
+		t.Fatalf("backfilled seqs = (newTerm:%d, oldTerm:%d, queued:%d), want (11, 12, 13)", gotNewTerm.Seq, gotOldTerm.Seq, gotQueued.Seq)
+	}
+	// Backfilled TerminalSeq follows FinishedAt ascending: recOldTerm (t0+1m)=1, recNewTerm (t0+2m)=2, queued=0.
+	if gotOldTerm.TerminalSeq != 1 || gotNewTerm.TerminalSeq != 2 || gotQueued.TerminalSeq != 0 {
+		t.Fatalf("backfilled terminalSeqs = (oldTerm:%d, newTerm:%d, queued:%d), want (1, 2, 0)", gotOldTerm.TerminalSeq, gotNewTerm.TerminalSeq, gotQueued.TerminalSeq)
+	}
+
+	// New operations continue strictly above backfilled sequences.
+	fresh, _, err := reopened.SubmitTx(
+		RequestKey{WorkspaceKey: "ws-legacy", RequestID: "req-after"},
+		testTaskSpec("after"),
+		func(string) (Record, error) { return Record{Backend: "codex"}, nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Seq != 14 {
+		t.Fatalf("fresh seq = %d, want 14", fresh.Seq)
+	}
+	freshTerm, err := reopened.MarkTerminal(fresh.JobID, TerminalUpdate{
+		State:   protocol.PublicStateCompleted,
+		Cleanup: protocol.CleanupClean,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freshTerm.TerminalSeq != 3 {
+		t.Fatalf("fresh terminalSeq = %d, want 3", freshTerm.TerminalSeq)
+	}
+}
+
+func TestSnapshotReadConsistency(t *testing.T) {
+	store := newTestStore(t)
+	defer closeTestStore(t, store)
+
+	rec1, _, err := store.SubmitTx(RequestKey{WorkspaceKey: "ws-snap", RequestID: "r1"}, testTaskSpec("1"), func(string) (Record, error) {
+		return Record{Backend: "codex"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, _, err := store.SubmitTx(RequestKey{WorkspaceKey: "ws-snap", RequestID: "r2"}, testTaskSpec("2"), func(string) (Record, error) {
+		return Record{Backend: "codex"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	term1, err := store.MarkTerminal(rec1.JobID, TerminalUpdate{
+		State:   protocol.PublicStateCompleted,
+		Cleanup: protocol.CleanupClean,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listRecords, listWatermark, err := store.ListSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listRecords) != 2 || listWatermark != term1.TerminalSeq {
+		t.Fatalf("ListSnapshot = (%d records, watermark=%d), want (2, %d)", len(listRecords), listWatermark, term1.TerminalSeq)
+	}
+
+	manyRecords, manyWatermark, missingID, err := store.GetManySnapshot([]string{rec2.JobID, rec1.JobID, rec2.JobID})
+	if err != nil || missingID != "" {
+		t.Fatalf("GetManySnapshot = (missing=%q, err=%v)", missingID, err)
+	}
+	if len(manyRecords) != 2 || manyRecords[0].JobID != rec2.JobID || manyRecords[1].JobID != rec1.JobID || manyWatermark != term1.TerminalSeq {
+		t.Fatalf("GetManySnapshot = (%+v, watermark=%d), want [%s, %s] with watermark %d", manyRecords, manyWatermark, rec2.JobID, rec1.JobID, term1.TerminalSeq)
+	}
+
+	_, _, missingID, err = store.GetManySnapshot([]string{rec1.JobID, "job-absent"})
+	if !errors.Is(err, ErrNotFound) || missingID != "job-absent" {
+		t.Fatalf("GetManySnapshot(missing) = (missing=%q, err=%v), want (job-absent, ErrNotFound)", missingID, err)
+	}
+
+	term2, err := store.MarkTerminal(rec2.JobID, TerminalUpdate{
+		State:        protocol.PublicStateFailed,
+		Cleanup:      protocol.CleanupClean,
+		FailureClass: protocol.FailureClassBackendError,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if term2.TerminalSeq <= listWatermark {
+		t.Fatalf("subsequent TerminalSeq = %d, want > snapshot watermark %d", term2.TerminalSeq, listWatermark)
+	}
 }
