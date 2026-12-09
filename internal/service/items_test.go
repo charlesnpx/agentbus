@@ -253,25 +253,29 @@ func TestTranscriptItemsCapTextAndDoNotCoalesceReasoningOrToolResults(t *testing
 
 	items := readTranscriptItems(t, record)
 	want := []struct {
-		kind transcriptItemKind
-		name string
+		kind      transcriptItemKind
+		name      string
+		text      string
+		truncated bool
 	}{
-		{kind: transcriptItemMessage},
-		{kind: transcriptItemTool, name: "large-output"},
-		{kind: transcriptItemReasoning},
-		{kind: transcriptItemReasoning},
-		{kind: transcriptItemToolResult},
-		{kind: transcriptItemToolResult},
+		{kind: transcriptItemMessage, text: prefix, truncated: false},
+		{kind: transcriptItemMessage, text: "€", truncated: false},
+		{kind: transcriptItemTool, name: "large-output", text: prefix, truncated: true},
+		{kind: transcriptItemReasoning, text: prefix, truncated: true},
+		{kind: transcriptItemReasoning, text: prefix, truncated: true},
+		{kind: transcriptItemToolResult, text: prefix, truncated: true},
+		{kind: transcriptItemToolResult, text: prefix, truncated: true},
 	}
 	if len(items) != len(want) {
 		t.Fatalf("item count = %d, want %d: %#v", len(items), len(want), items)
 	}
 	for index, item := range items {
-		if item.Kind != string(want[index].kind) || item.Name != want[index].name {
-			t.Fatalf("item %d = %+v, want kind %q and name %q", index, item, want[index].kind, want[index].name)
+		expected := want[index]
+		if item.Kind != string(expected.kind) || item.Name != expected.name {
+			t.Fatalf("item %d = %+v, want kind %q and name %q", index, item, expected.kind, expected.name)
 		}
-		if len(item.Text) > transcriptItemTextCap || !utf8.ValidString(item.Text) || item.Text != prefix || !item.Truncated {
-			t.Fatalf("capped item = %+v, want valid %d-byte-or-less text ending before the partial rune", item, transcriptItemTextCap)
+		if len(item.Text) > transcriptItemTextCap || !utf8.ValidString(item.Text) || item.Text != expected.text || item.Truncated != expected.truncated {
+			t.Fatalf("item %d = %+v, want valid %d-byte-or-less text=%q truncated=%t", index, item, transcriptItemTextCap, expected.text, expected.truncated)
 		}
 	}
 }
@@ -992,7 +996,7 @@ func TestItemAssemblerFlushesImmediatelyAtTextCap(t *testing.T) {
 		}
 	})
 
-	t.Run("overflow past 4 KB cap flushes immediately as truncated", func(t *testing.T) {
+	t.Run("crossing 4 KB cap flushes full chunk and continues streaming", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "items.jsonl")
 		writer := newItemSidecarWriter(path, transcriptItemTextCap, transcriptItemFileCap, nil)
 		fixed := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
@@ -1000,25 +1004,83 @@ func TestItemAssemblerFlushesImmediatelyAtTextCap(t *testing.T) {
 		assembler.now = func() time.Time { return fixed }
 		assembler.flushInterval = 2 * time.Second
 
-		longText := strings.Repeat("x", transcriptItemTextCap+128)
-		assembler.absorb(engine.Event{Type: engine.EventAgentText, Text: longText}, longText)
+		first := strings.Repeat("x", transcriptItemTextCap-1)
+		crossing := "yz"
+		tail := "more"
+		full := first + crossing + tail
+
+		assembler.absorb(engine.Event{Type: engine.EventAgentText, Text: first}, first)
+		assembler.absorb(engine.Event{Type: engine.EventAgentText, Text: crossing}, crossing)
 		live := readTranscriptSidecar(path, protocol.JobTranscriptParams{})
-		if live.ItemCount != 1 || len(live.Items) != 1 || len(live.Items[0].Text) != transcriptItemTextCap || !live.Items[0].Truncated {
-			t.Fatalf("live transcript after 4 KB overflow = %#v, want immediate truncated flush", live)
+		if live.ItemCount != 1 || len(live.Items) != 1 || live.Items[0].Text != first+"y" || live.Items[0].Truncated {
+			t.Fatalf("live transcript after crossing 4 KB cap = %#v, want full 4 KB untruncated chunk", live)
 		}
 
-		assembler.absorb(engine.Event{Type: engine.EventAgentText, Text: "ignored tail"}, "ignored tail")
-		if live := readTranscriptSidecar(path, protocol.JobTranscriptParams{}); live.ItemCount != 1 {
-			t.Fatalf("live transcript after tail on truncated run = %#v, want still 1 item", live)
-		}
-
-		assembler.absorb(engine.Event{Type: engine.EventResultMessage, Text: longText}, longText)
+		assembler.absorb(engine.Event{Type: engine.EventAgentText, Text: tail}, tail)
+		assembler.absorb(engine.Event{Type: engine.EventResultMessage, Text: full}, full)
 		assembler.finishTurn()
 		writer.close()
 
 		final := readTranscriptSidecar(path, protocol.JobTranscriptParams{})
-		if final.ItemCount != 2 || len(final.Items) != 2 || !final.Items[0].Truncated || !final.Items[1].Truncated {
-			t.Fatalf("final transcript after truncated run = %#v, want truncated run plus result", final)
+		if final.ItemCount != 2 || len(final.Items) != 2 {
+			t.Fatalf("final transcript = %#v, want 2 deduplicated chunks", final)
+		}
+		if final.Items[0].Text != first+"y" || final.Items[0].Truncated || final.Items[1].Text != "z"+tail || final.Items[1].Truncated {
+			t.Fatalf("final chunks = %#v, want full text split across two untruncated chunks", final.Items)
+		}
+	})
+
+	t.Run("streams 10 KiB in 5-byte deltas within 2s without dropping bytes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "items.jsonl")
+		writer := newItemSidecarWriter(path, transcriptItemTextCap, transcriptItemFileCap, nil)
+		run := newActiveExecution("job-stream-10k", nil)
+		current := time.Date(2026, time.December, 9, 10, 0, 0, 0, time.UTC)
+		assembler := newItemAssembler(run, writer)
+		assembler.now = func() time.Time { return current }
+		assembler.flushInterval = 2 * time.Second
+
+		const totalBytes = 10 * 1024
+		const deltaSize = 5
+		var expected strings.Builder
+		expected.Grow(totalBytes)
+		for i := 0; i < totalBytes; i++ {
+			expected.WriteByte(byte('a' + (i % 26)))
+		}
+		full := expected.String()
+
+		for offset := 0; offset < len(full); offset += deltaSize {
+			end := offset + deltaSize
+			if end > len(full) {
+				end = len(full)
+			}
+			chunk := full[offset:end]
+			current = current.Add(500 * time.Microsecond)
+			assembler.absorb(engine.Event{Type: engine.EventAgentText, Text: chunk}, chunk)
+		}
+
+		// Two full 4 KiB chunks must already be on disk while the turn is active.
+		live := readTranscriptSidecar(path, protocol.JobTranscriptParams{})
+		if live.ItemCount != 2 || len(live.Items) != 2 {
+			t.Fatalf("live transcript after 10 KiB stream = %#v, want 2 flushed chunks before turn end", live)
+		}
+
+		assembler.absorb(engine.Event{Type: engine.EventResultMessage, Text: full}, full)
+		assembler.finishTurn()
+		writer.close()
+
+		final := readTranscriptSidecar(path, protocol.JobTranscriptParams{})
+		if final.ItemCount != 3 || len(final.Items) != 3 {
+			t.Fatalf("final transcript = %#v, want 3 chunks without duplicate result item", final)
+		}
+		var combined strings.Builder
+		for index, item := range final.Items {
+			if item.Kind != string(transcriptItemMessage) || item.Truncated || len(item.Text) > transcriptItemTextCap {
+				t.Fatalf("chunk %d = %+v, want untruncated message within %d-byte cap", index, item, transcriptItemTextCap)
+			}
+			combined.WriteString(item.Text)
+		}
+		if combined.String() != full {
+			t.Fatalf("reconstructed transcript len = %d, want %d with exact byte match", combined.Len(), len(full))
 		}
 	})
 }
