@@ -4,7 +4,7 @@ Agentbus protocol version 4 is a JSON-RPC 2.0 service over a local,
 newline-delimited Unix socket. Each frame is one JSON object followed by a
 newline. The daemon accepts only protocol version 4.
 
-The wire surface has ten methods:
+The wire surface has eleven methods:
 
 | Method | Purpose |
 | --- | --- |
@@ -13,6 +13,7 @@ The wire surface has ten methods:
 | job.submit | Create or replay an identified job. |
 | job.get | Read one identified job. |
 | job.list | List compact job summaries with optional workspace, tag, and state filters. |
+| job.wait | Block until a matching job event occurs or the wait timeout elapses. |
 | job.transcript | Return a stateless digest and selected captured items for one job. |
 | job.cancel | Request cancellation of one job. |
 | artifacts.prune | Preview or remove eligible Agentbus-owned diagnostic artifacts. |
@@ -69,6 +70,14 @@ Agentbus errors. The stable data.code values are:
 
 jobId is included when the error relates to a known or requested job. Clients
 should branch on data.code, not on message text.
+
+Every method decodes its parameter object strictly and rejects unknown fields
+with `data.code: "invalid_task_spec"`. Whenever an `invalid_task_spec` error
+message contains `unknown field`, the daemon appends
+`(daemon release <release>, protocol 4; client/daemon version skew)` to
+`error.message` (using `unknown` when the daemon release is unset or `dev`).
+This diagnostic suffix helps operators identify a mismatched client and daemon;
+clients should still branch on `data.code`.
 
 ## protocol.hello
 
@@ -329,6 +338,129 @@ request. When there is no further page, those fields are omitted. The CLI sends
 a limit of 50 by default, supports `--before <nextCursor>` for continuation,
 and uses `--all` to omit the wire limit.
 
+## job.wait
+
+`job.wait` requires a JSON-RPC `id` and blocks until at least one watched job
+triggers an event or `timeoutMs` elapses.
+
+~~~json
+{
+  "workspaceKey": "project",
+  "tags": {"team": "core"},
+  "cursor": "opaque-cursor-token",
+  "timeoutMs": 180000,
+  "quietAfterMs": 180000,
+  "queuedAfterMs": 300000,
+  "firstCheckAfterMs": 0
+}
+~~~
+
+Selectors are mutually exclusive and at least one is required:
+
+- Supply `jobIds` (one or more non-blank job IDs; duplicates are ignored), OR
+- Supply a filter with `workspaceKey` and/or a non-empty `tags` map (combined
+  with AND using the same matching rules as `job.list`).
+
+Combining `jobIds` with `workspaceKey` or `tags`, supplying no selector, or
+including an empty/whitespace job ID returns `invalid_task_spec`.
+
+`timeoutMs` is required and must be between `1` and `14400000` (4 hours); zero,
+omitted, negative, or larger values return `invalid_task_spec`. `quietAfterMs`,
+`queuedAfterMs`, and `firstCheckAfterMs` are optional non-negative millisecond
+thresholds; `0` or omission disables the corresponding event kind. (The
+`agentbus wait` CLI defaults to `--timeout 3m`, `--quiet-after 3m`,
+`--queued-after 5m`, and `--first-check-after 0s`.) If no event fires before
+`timeoutMs` elapses, `job.wait` returns normally with `events: []`, the updated
+`cursor`, and `timedOut: true`.
+
+`ignoreFinished` (boolean, optional) and `cursor` (string, optional) are
+mutually exclusive: setting `ignoreFinished: true` together with a non-empty
+`cursor` returns `invalid_task_spec`. On an initial call with
+`ignoreFinished: true` and no `cursor`, the daemon seeds the cursor's finished
+set with every matching job that is already terminal (`completed`, `failed`,
+`canceled`, or `unknown`) before evaluating events, so those jobs do not emit
+`finished` or `process_gone`.
+
+The result shape is:
+
+~~~json
+{
+  "events": [
+    {
+      "event": "finished",
+      "jobId": "string",
+      "backend": "codex",
+      "state": "completed",
+      "liveness": "alive",
+      "tags": {"team": "core"},
+      "queuedAt": "2026-08-20T12:00:00Z",
+      "startedAt": "2026-08-20T12:00:01Z",
+      "lastActivityAt": "2026-08-20T12:02:00Z",
+      "finishedAt": "2026-08-20T12:02:05Z"
+    }
+  ],
+  "cursor": "opaque-cursor-token",
+  "timedOut": false
+}
+~~~
+
+Each event always includes `event`, `jobId`, `backend`, `state`, and `queuedAt`.
+`liveness` appears only for a `running` job with a recorded process claim.
+`tags`, `startedAt`, `lastActivityAt`, and `finishedAt` appear when applicable
+(`lastActivityAt` only for a `running` job with live activity observed in this
+daemon). Events are ordered by job `createdAt` ascending and `jobId` ascending,
+with at most one event per job per response.
+
+Event kinds are evaluated per candidate job in strict precedence order (the
+first matching condition emits one event for that job and suppresses lower
+checks for that job in the same response):
+
+1. `finished`: `state` is `completed`, `failed`, or `canceled`, and the job is
+   not already recorded in the cursor's finished set.
+2. `process_gone`: `state` is `unknown` and the job is not in the cursor's
+   finished set, OR `state` is `running` and `liveness` is `gone`.
+3. `quiet`: `quietAfterMs > 0`, `state` is `running`, and elapsed time since
+   the latest of `lastActivityAt` (falling back to durable `updatedAt` when no
+   live activity timestamp exists) and the job's last quiet-check timestamp in
+   the cursor is at least `quietAfterMs`.
+4. `queued_too_long`: `queuedAfterMs > 0`, `state` is `queued`, the job is not
+   in the cursor's queued-notified set, and elapsed time since `queuedAt` is
+   strictly greater than `queuedAfterMs`.
+5. `first_check`: `firstCheckAfterMs > 0`, `state` is `running`, `startedAt` is
+   present, the job is not in the cursor's first-checked set, and elapsed time
+   since `startedAt` is at least `firstCheckAfterMs`.
+
+`cursor` is an opaque stateless token returned on every response (both event
+responses and timeouts) so callers can pass it unchanged to the next `job.wait`
+call. Malformed or unknown-field cursors return `invalid_task_spec`. Across
+calls, the cursor tracks:
+
+- finished jobs reported via `finished` or terminal `process_gone`
+  (`state: "unknown"`), plus jobs seeded by `ignoreFinished: true`, preventing
+  duplicate terminal notifications (a running job with `liveness: "gone"` is
+  not added to the finished set);
+- jobs that have emitted `first_check` (emitted at most once per job);
+- jobs that have emitted `queued_too_long` while queued (pruned once the job
+  leaves `queued` or no longer exists);
+- per-job timestamps of the last `quiet` event, advancing the quiet baseline so
+  `quiet` repeats only after another `quietAfterMs` without newer activity
+  (pruned once the job is terminal or no longer exists).
+
+Error and lifecycle behavior:
+
+- `unknown_job`: when `jobIds` includes any ID not found in the store,
+  `job.wait` fails with `unknown_job` and `data.jobId` set to that ID. Filter
+  watches (`workspaceKey`/`tags`) do not return `unknown_job` when zero jobs
+  match; they wait for matching jobs until an event occurs or `timeoutMs`
+  expires.
+- `daemon_draining`: if the daemon is already draining when `job.wait` arrives,
+  or begins draining while `job.wait` is blocked, `job.wait` wakes promptly and
+  returns `daemon_draining`. Blocked `job.wait` calls do not delay stale-binary
+  quiet drains, while shutdown waits for active waiters to return
+  `daemon_draining` cleanly before closing the store.
+- Client disconnect (EOF) cancels a running `job.wait` handler promptly without
+  cancelling already-queued non-wait requests on the same connection.
+
 ## job.transcript
 
 job.transcript requires jobId and reads the append-only item sidecar for that
@@ -457,8 +589,10 @@ results, terminal timestamps, or observed provider session IDs.
 Before refusing for uncertain cleanup, the daemon rechecks a terminal job's
 recorded process group. Absence in the same boot, state-root and PID namespace
 scope can establish clean cleanup; this observation sends no signal. Different
-or unreadable scopes remain uncertain. Resume admission and restart
-reconciliation perform the same recheck.
+or unreadable scopes remain uncertain. `job.get` (and so `agentbus status
+<job-id>`, `agentbus result`, and `agentbus cancel`, which read the full record
+via `job.get`), resume admission, and restart reconciliation perform the same
+recheck.
 
 The result is `{rootJobId, sessionDiscardedAt, homeRemoval}`, where
 `homeRemoval` is `removed`, `already_absent`, or `failed`; failures include a
@@ -536,6 +670,11 @@ match the corresponding selection members. Daemon defaults apply independently
 when task values are omitted. `modelReported` and `effortReported` are provider
 observations and never change this selection. `logsPruned` indicates removed raw
 log sidecars; diagnostics report operational problems.
+
+For a terminal job with `cleanup: "uncertain"` (or when checking a terminal
+job's lineage for `resumable`), `job.get` re-observes the recorded process
+group in its original scope without sending any signal and updates `cleanup` to
+`clean` if the group is absent before projecting the record.
 
 startedAt, finishedAt, deadline, remainingMs, tags, result, contract, failure,
 cancellationReason, logPaths, modelRequested, effortRequested, modelReported,
@@ -696,8 +835,10 @@ cleanup is independent of state:
 
 For example, a completed job can have cleanup set to uncertain and still retain
 its result and schema verdict. Cleanup may later become clean when the recorded
-process group is observed absent in its original scope; the job outcome,
-result, and request identity do not change.
+process group is observed absent in its original scope during restart
+reconciliation, `job.get` (including `agentbus status <job-id>`, `agentbus
+result`, and `agentbus cancel`), resume admission, or `session.discard`; the
+job outcome, result, and request identity do not change.
 
 Failure classes are data on failed jobs, not more states:
 

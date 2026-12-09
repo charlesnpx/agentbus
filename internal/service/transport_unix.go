@@ -27,15 +27,15 @@ import (
 )
 
 type connection struct {
-	server *Server
-	conn   net.Conn
-	ctx    context.Context
-	hello  bool
+	server  *Server
+	conn    net.Conn
+	waitCtx context.Context
+	hello   bool
 }
 
-func (c *connection) context() context.Context {
-	if c != nil && c.ctx != nil {
-		return c.ctx
+func (c *connection) waitContext() context.Context {
+	if c != nil && c.waitCtx != nil {
+		return c.waitCtx
 	}
 	return context.Background()
 }
@@ -112,14 +112,14 @@ func (q *connectionFrameQueue) pop() (scannedFrame, bool) {
 
 func (c *connection) serve() {
 	defer c.conn.Close()
-	connCtx, cancelConn := context.WithCancel(context.Background())
-	defer cancelConn()
-	c.ctx = connCtx
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+	c.waitCtx = waitCtx
 
 	queue := newConnectionFrameQueue()
 	go func() {
 		defer queue.close()
-		defer cancelConn()
+		defer cancelWait()
 		scanner := bufio.NewScanner(c.conn)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
@@ -153,24 +153,25 @@ func (c *connection) serve() {
 			})
 			break
 		}
-		if connCtx.Err() != nil {
-			break
-		}
 		var request protocol.Request
 		if err := json.Unmarshal(frame.line, &request); err != nil {
-			_ = c.writeResponse(protocol.Response{
+			if err := c.writeResponse(protocol.Response{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   protocol.NewError(protocol.ErrorInvalidTaskSpec, "malformed JSON-RPC frame", protocol.ErrorData{}),
-			})
+			}); err != nil {
+				break
+			}
 			continue
 		}
 		if len(request.ID) == 0 && requiresRequestID(request.Method) {
-			_ = c.writeResponse(protocol.Response{
+			if err := c.writeResponse(protocol.Response{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   protocol.NewError(protocol.ErrorInvalidTaskSpec, request.Method+" requires a JSON-RPC id", protocol.ErrorData{}),
-			})
+			}); err != nil {
+				break
+			}
 			continue
 		}
 		admitted := false
@@ -188,9 +189,10 @@ func (c *connection) serve() {
 		} else {
 			outcome = c.server.handle(c, request)
 		}
+		var writeErr error
 		if len(request.ID) != 0 {
 			response := protocol.Response{JSONRPC: "2.0", ID: request.ID, Result: outcome.result, Error: outcome.err}
-			_ = c.writeResponse(response)
+			writeErr = c.writeResponse(response)
 		}
 		if admitted {
 			if isWait {
@@ -198,6 +200,9 @@ func (c *connection) serve() {
 			} else {
 				c.server.endRequest()
 			}
+		}
+		if writeErr != nil {
+			break
 		}
 	}
 }
@@ -265,7 +270,7 @@ func (s *Server) dispatch(connection *connection, request protocol.Request) requ
 	case protocol.MethodJobList:
 		return s.handleJobList(request.Params)
 	case protocol.MethodJobWait:
-		return s.handleJobWait(connection.context(), request.Params)
+		return s.handleJobWait(connection.waitContext(), request.Params)
 	case protocol.MethodJobTranscript:
 		return s.handleJobTranscript(request.Params)
 	case protocol.MethodJobCancel:
