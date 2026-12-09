@@ -712,7 +712,7 @@ func TestProjectLogPathsReportsTruncation(t *testing.T) {
 	}
 	if file, err := os.Open(paths.Stdout); err == nil {
 		_ = file.Close()
-		t.Fatal("stdout log remained readable after removing permissions")
+		t.Skip("file permissions are not enforced for this user (for example root); skipping the unreadable-log check")
 	}
 	wire = projectLogPaths(record)
 	if wire == nil || wire.StdoutTruncated != nil {
