@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -39,19 +40,85 @@ func (c *connection) context() context.Context {
 	return context.Background()
 }
 
+const maxQueuedConnectionFrames = 64
+
+type scannedFrame struct {
+	line []byte
+	err  error
+}
+
+type connectionFrameQueue struct {
+	mu     sync.Mutex
+	frames []scannedFrame
+	closed bool
+	notify chan struct{}
+}
+
+func newConnectionFrameQueue() *connectionFrameQueue {
+	return &connectionFrameQueue{notify: make(chan struct{}, 1)}
+}
+
+func (q *connectionFrameQueue) push(frame scannedFrame) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
+	if frame.err == nil && len(q.frames) >= maxQueuedConnectionFrames {
+		q.frames = append(q.frames, scannedFrame{err: errors.New("too many pipelined JSON-RPC frames")})
+		q.closed = true
+		q.mu.Unlock()
+		q.signal()
+		return false
+	}
+	q.frames = append(q.frames, frame)
+	q.mu.Unlock()
+	q.signal()
+	return true
+}
+
+func (q *connectionFrameQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *connectionFrameQueue) signal() {
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *connectionFrameQueue) pop() (scannedFrame, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.frames) > 0 {
+			frame := q.frames[0]
+			q.frames[0] = scannedFrame{}
+			q.frames = q.frames[1:]
+			q.mu.Unlock()
+			return frame, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return scannedFrame{}, false
+		}
+		q.mu.Unlock()
+		<-q.notify
+	}
+}
+
 func (c *connection) serve() {
 	defer c.conn.Close()
 	connCtx, cancelConn := context.WithCancel(context.Background())
 	defer cancelConn()
 	c.ctx = connCtx
 
-	type scannedFrame struct {
-		line []byte
-		err  error
-	}
-	frames := make(chan scannedFrame)
+	queue := newConnectionFrameQueue()
 	go func() {
-		defer close(frames)
+		defer queue.close()
 		defer cancelConn()
 		scanner := bufio.NewScanner(c.conn)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -60,14 +127,20 @@ func (c *connection) serve() {
 			if len(line) == 0 {
 				continue
 			}
-			frames <- scannedFrame{line: append([]byte(nil), line...)}
+			if !queue.push(scannedFrame{line: append([]byte(nil), line...)}) {
+				return
+			}
 		}
 		if err := scanner.Err(); err != nil {
-			frames <- scannedFrame{err: err}
+			queue.push(scannedFrame{err: err})
 		}
 	}()
 
-	for frame := range frames {
+	for {
+		frame, ok := queue.pop()
+		if !ok {
+			break
+		}
 		if frame.err != nil {
 			message := "JSON-RPC connection read failed"
 			if errors.Is(frame.err, bufio.ErrTooLong) {
@@ -78,6 +151,9 @@ func (c *connection) serve() {
 				ID:      json.RawMessage("null"),
 				Error:   protocol.NewError(protocol.ErrorInvalidTaskSpec, message, protocol.ErrorData{}),
 			})
+			break
+		}
+		if connCtx.Err() != nil {
 			break
 		}
 		var request protocol.Request
@@ -98,9 +174,14 @@ func (c *connection) serve() {
 			continue
 		}
 		admitted := false
+		isWait := request.Method == protocol.MethodJobWait
 		var outcome requestOutcome
 		if request.Method != protocol.MethodHello && c.hello {
-			admitted = c.server.beginRequest()
+			if isWait {
+				admitted = c.server.beginWaitRequest()
+			} else {
+				admitted = c.server.beginRequest()
+			}
 		}
 		if request.Method != protocol.MethodHello && c.hello && !admitted {
 			outcome.err = protocol.NewError(protocol.ErrorDaemonDraining, "daemon is draining", protocol.ErrorData{})
@@ -112,7 +193,11 @@ func (c *connection) serve() {
 			_ = c.writeResponse(response)
 		}
 		if admitted {
-			c.server.endRequest()
+			if isWait {
+				c.server.endWaitRequest()
+			} else {
+				c.server.endRequest()
+			}
 		}
 	}
 }

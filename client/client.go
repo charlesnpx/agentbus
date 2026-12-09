@@ -155,6 +155,11 @@ func (result StartResult) KillAndWait() error {
 // Starter starts an agentbus foreground daemon process.
 type Starter func(context.Context, StartOptions) (StartResult, error)
 
+type pendingRequest struct {
+	conn net.Conn
+	ch   chan protocol.Response
+}
+
 // Client is a typed JSON-RPC client for the local agentbus daemon.
 type Client struct {
 	opts       Options
@@ -167,7 +172,7 @@ type Client struct {
 	mu      sync.Mutex
 	conn    net.Conn
 	reader  *bufio.Reader
-	pending map[string]chan protocol.Response
+	pending map[string]pendingRequest
 	closed  bool
 	ids     atomic.Uint64
 }
@@ -207,7 +212,7 @@ func newClient(opts Options) (*Client, error) {
 		stateRoot:  root,
 		socketPath: socketPath,
 		tokenPath:  filepath.Join(root, protocol.TokenFileName),
-		pending:    make(map[string]chan protocol.Response),
+		pending:    make(map[string]pendingRequest),
 	}, nil
 }
 
@@ -742,7 +747,7 @@ func (c *Client) readLoop(conn net.Conn, reader *bufio.Reader) {
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
-			c.failPending(err)
+			c.failPendingForConn(conn, err)
 			c.mu.Lock()
 			if c.conn == conn {
 				c.conn = nil
@@ -767,29 +772,41 @@ func (c *Client) readLoop(conn net.Conn, reader *bufio.Reader) {
 		}
 		id := strings.Trim(string(resp.ID), `"`)
 		c.mu.Lock()
-		ch := c.pending[id]
-		delete(c.pending, id)
+		req, ok := c.pending[id]
+		if ok && req.conn == conn {
+			delete(c.pending, id)
+		} else {
+			ok = false
+		}
 		c.mu.Unlock()
-		if ch != nil {
-			ch <- resp
-			close(ch)
+		if ok && req.ch != nil {
+			req.ch <- resp
+			close(req.ch)
 		}
 	}
 }
 
-func (c *Client) failPending(err error) {
+func (c *Client) failPendingForConn(conn net.Conn, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for id, ch := range c.pending {
+	for id, req := range c.pending {
+		if req.conn != conn {
+			continue
+		}
 		delete(c.pending, id)
-		ch <- protocol.Response{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Error: protocol.NewError(protocol.ErrorBackendUnavailable, err.Error(), protocol.ErrorData{})}
-		close(ch)
+		req.ch <- protocol.Response{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Error: protocol.NewError(protocol.ErrorBackendUnavailable, err.Error(), protocol.ErrorData{})}
+		close(req.ch)
 	}
 }
 
 func (c *Client) do(ctx context.Context, method string, params any, result any) error {
+	_, err := c.doWithConn(ctx, method, params, result)
+	return err
+}
+
+func (c *Client) doWithConn(ctx context.Context, method string, params any, result any) (net.Conn, error) {
 	if err := c.ensureConnected(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	id := strconv.FormatUint(c.ids.Add(1), 10)
 	req := protocol.Request{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Method: method}
@@ -798,15 +815,13 @@ func (c *Client) do(ctx context.Context, method string, params any, result any) 
 	}
 	ch := make(chan protocol.Response, 1)
 	c.mu.Lock()
-	c.pending[id] = ch
 	conn := c.conn
-	c.mu.Unlock()
 	if conn == nil {
-		c.mu.Lock()
-		delete(c.pending, id)
 		c.mu.Unlock()
-		return errors.New("agentbus client is not connected")
+		return nil, errors.New("agentbus client is not connected")
 	}
+	c.pending[id] = pendingRequest{conn: conn, ch: ch}
+	c.mu.Unlock()
 	c.writeMu.Lock()
 	err := writeDeadline(ctx, conn, req)
 	c.writeMu.Unlock()
@@ -815,26 +830,26 @@ func (c *Client) do(ctx context.Context, method string, params any, result any) 
 		delete(c.pending, id)
 		c.mu.Unlock()
 		_ = c.reconnect(ctx)
-		return err
+		return conn, err
 	}
 	select {
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return ctx.Err()
+		return conn, ctx.Err()
 	case resp := <-ch:
 		if resp.Error != nil {
-			return rpcResponseError(*resp.Error)
+			return conn, rpcResponseError(*resp.Error)
 		}
 		if result == nil {
-			return nil
+			return conn, nil
 		}
 		raw, err := json.Marshal(resp.Result)
 		if err != nil {
-			return err
+			return conn, err
 		}
-		return json.Unmarshal(raw, result)
+		return conn, json.Unmarshal(raw, result)
 	}
 }
 
@@ -985,22 +1000,24 @@ func (c *Client) JobWait(ctx context.Context, params JobWaitParams) (JobWaitResu
 		defer cancel()
 	}
 	var out JobWaitResult
-	err := c.do(callCtx, protocol.MethodJobWait, params, &out)
+	usedConn, err := c.doWithConn(callCtx, protocol.MethodJobWait, params, &out)
 	if err != nil && callCtx.Err() != nil {
-		c.dropConnection()
+		c.dropConnection(usedConn)
 	}
 	return out, err
 }
 
-func (c *Client) dropConnection() {
-	c.mu.Lock()
-	conn := c.conn
-	c.conn = nil
-	c.reader = nil
-	c.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
+func (c *Client) dropConnection(conn net.Conn) {
+	if conn == nil {
+		return
 	}
+	c.mu.Lock()
+	if c.conn == conn {
+		c.conn = nil
+		c.reader = nil
+	}
+	c.mu.Unlock()
+	_ = conn.Close()
 }
 
 // JobTranscript returns the captured transcript digest and selected items for

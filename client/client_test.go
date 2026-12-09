@@ -573,7 +573,7 @@ func newOneShotClient(t *testing.T, response protocol.Response) (*Client, <-chan
 	client := &Client{
 		conn:    clientConn,
 		reader:  bufio.NewReader(clientConn),
-		pending: make(map[string]chan protocol.Response),
+		pending: make(map[string]pendingRequest),
 	}
 	requests := make(chan protocol.Request, 1)
 	done := make(chan error, 1)
@@ -1715,5 +1715,119 @@ func TestClientJobWaitCancelClosesConnection(t *testing.T) {
 	case <-eofSeen:
 	case <-time.After(time.Second):
 		t.Fatal("server did not observe EOF after JobWait context canceled")
+	}
+}
+
+type delayedReadErrorConn struct {
+	net.Conn
+	releaseErr chan struct{}
+	readOnce   sync.Once
+	readDone   chan struct{}
+}
+
+func (c *delayedReadErrorConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		<-c.releaseErr
+		c.readOnce.Do(func() { close(c.readDone) })
+	}
+	return n, err
+}
+
+func TestClientDropConnectionOldReadLoopDoesNotFailNewConnection(t *testing.T) {
+	client, err := newClient(Options{StateRoot: t.TempDir(), DisableAutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	oldPipeClient, oldPipeServer := net.Pipe()
+	defer oldPipeServer.Close()
+	oldConn := &delayedReadErrorConn{
+		Conn:       oldPipeClient,
+		releaseErr: make(chan struct{}),
+		readDone:   make(chan struct{}),
+	}
+	client.conn = oldConn
+	client.reader = bufio.NewReader(oldConn)
+	go client.readLoop(oldConn, client.reader)
+
+	// Drop the old connection while its readLoop is still delayed before handling the error.
+	client.dropConnection(oldConn)
+
+	// Install a new connection and start a request on it before the old readLoop finishes unwinding.
+	newClientConn, newServerConn := net.Pipe()
+	defer newServerConn.Close()
+	client.mu.Lock()
+	client.conn = newClientConn
+	client.reader = bufio.NewReader(newClientConn)
+	client.mu.Unlock()
+	go client.readLoop(newClientConn, client.reader)
+
+	newReqReceived := make(chan protocol.Request, 1)
+	releaseNewReply := make(chan struct{})
+	serverErr := make(chan error, 1)
+	go func() {
+		dec := json.NewDecoder(newServerConn)
+		var req protocol.Request
+		if err := dec.Decode(&req); err != nil {
+			serverErr <- err
+			return
+		}
+		newReqReceived <- req
+		<-releaseNewReply
+		serverErr <- json.NewEncoder(newServerConn).Encode(protocol.Response{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  JobGetResult{JobID: "job-new", State: protocol.PublicStateCompleted},
+		})
+	}()
+
+	getDone := make(chan struct {
+		res JobGetResult
+		err error
+	}, 1)
+	go func() {
+		res, err := client.JobGet(context.Background(), JobGetParams{JobID: "job-new"})
+		getDone <- struct {
+			res JobGetResult
+			err error
+		}{res: res, err: err}
+	}()
+
+	select {
+	case <-newReqReceived:
+	case <-time.After(time.Second):
+		t.Fatal("new connection did not receive JobGet request")
+	}
+
+	// Let the old readLoop observe its error and run failPendingForConn while newConn has an in-flight request.
+	close(oldConn.releaseErr)
+	select {
+	case <-oldConn.readDone:
+	case <-time.After(time.Second):
+		t.Fatal("old readLoop did not exit")
+	}
+	// Give the old readLoop a moment to finish failPendingForConn and its connection check.
+	time.Sleep(20 * time.Millisecond)
+
+	// Now reply on the new connection; JobGet must succeed and client.conn must remain newClientConn.
+	close(releaseNewReply)
+	select {
+	case got := <-getDone:
+		if got.err != nil || got.res.JobID != "job-new" || got.res.State != protocol.PublicStateCompleted {
+			t.Fatalf("new connection JobGet = (%+v, %v), want completed job-new", got.res, got.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new connection JobGet did not complete")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	activeConn := client.conn
+	client.mu.Unlock()
+	if activeConn != newClientConn {
+		t.Fatalf("client.conn = %v, want newClientConn", activeConn)
 	}
 }

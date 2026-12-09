@@ -374,9 +374,9 @@ func TestJobWaitQuietAndCursorResetAndPruning(t *testing.T) {
 		t.Fatalf("first quiet wait = %+v", res1)
 	}
 
-	// Verify cursor recorded q[jobID] == baseTime+3m unix seconds.
+	// Verify cursor recorded q[jobID] == baseTime+3m unix milliseconds.
 	decodedCursor, err := decodeJobWaitCursor(res1.Cursor)
-	if err != nil || decodedCursor.QuietCheckedAt[jobID] != baseTime.Add(3*time.Minute).Unix() {
+	if err != nil || decodedCursor.QuietCheckedAt[jobID] != baseTime.Add(3*time.Minute).UnixMilli() {
 		t.Fatalf("decoded cursor = %+v err=%v", decodedCursor, err)
 	}
 
@@ -431,6 +431,36 @@ func TestJobWaitQuietAndCursorResetAndPruning(t *testing.T) {
 		t.Fatalf("second quiet wait = %+v", res4)
 	}
 
+	// Verify sub-second QuietCheckedAt precision does not truncate down to whole seconds.
+	subBase := baseTime.Add(8*time.Minute + 750*time.Millisecond)
+	setNow(subBase)
+	subRes1 := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+		JobIDs:       []string{jobID},
+		Cursor:       res4.Cursor,
+		TimeoutMS:    1000,
+		QuietAfterMS: 200,
+	}))
+	if subRes1.TimedOut || len(subRes1.Events) != 1 || subRes1.Events[0].Event != protocol.WaitEventQuiet {
+		t.Fatalf("sub-second quiet 1 = %+v", subRes1)
+	}
+	setNow(subBase.Add(100 * time.Millisecond))
+	subDone := make(chan requestOutcome, 1)
+	go func() {
+		subDone <- server.handleJobWait(context.Background(), mustJSON(t, protocol.JobWaitParams{
+			JobIDs:       []string{jobID},
+			Cursor:       subRes1.Cursor,
+			TimeoutMS:    50,
+			QuietAfterMS: 200,
+		}))
+	}()
+	time.Sleep(20 * time.Millisecond)
+	setNow(subBase.Add(160 * time.Millisecond))
+	server.notifyWaiters()
+	subRes2 := waitResultForTest(t, <-subDone)
+	if !subRes2.TimedOut || len(subRes2.Events) != 0 {
+		t.Fatalf("sub-second quiet before 200ms = %+v, want timed out", subRes2)
+	}
+
 	// Terminalize job -> wait emits finished AND prunes jobID from cursor.QuietCheckedAt.
 	if _, err := store.MarkTerminal(jobID, jobstore.TerminalUpdate{
 		State:      protocol.PublicStateCompleted,
@@ -441,7 +471,7 @@ func TestJobWaitQuietAndCursorResetAndPruning(t *testing.T) {
 	}
 	res5 := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
 		JobIDs:       []string{jobID},
-		Cursor:       res4.Cursor,
+		Cursor:       subRes2.Cursor,
 		TimeoutMS:    1000,
 		QuietAfterMS: int64((3 * time.Minute) / time.Millisecond),
 	}))
@@ -516,6 +546,7 @@ func TestJobWaitFirstCheckOnceOnly(t *testing.T) {
 }
 
 func TestJobWaitQueuedTooLong(t *testing.T) {
+	var clockMu sync.Mutex
 	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
 	jobID := submitTaggedJobForWaitTest(t, server, "ws-qtl", "req-qtl", "fake", nil)
 	store, err := server.ensureJobStore()
@@ -526,17 +557,82 @@ func TestJobWaitQueuedTooLong(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	now := record.CreatedAt.Add(6 * time.Minute)
 	server.waitNowFn = func() time.Time {
-		return record.CreatedAt.Add(6 * time.Minute)
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
 	}
 
-	res := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+	first := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
 		JobIDs:        []string{jobID},
 		TimeoutMS:     1000,
 		QueuedAfterMS: int64((5 * time.Minute) / time.Millisecond),
 	}))
-	if res.TimedOut || len(res.Events) != 1 || res.Events[0].Event != protocol.WaitEventQueuedTooLong || res.Events[0].State != protocol.PublicStateQueued {
-		t.Fatalf("queued_too_long wait = %+v", res)
+	if first.TimedOut || len(first.Events) != 1 || first.Events[0].Event != protocol.WaitEventQueuedTooLong || first.Events[0].State != protocol.PublicStateQueued {
+		t.Fatalf("queued_too_long wait = %+v", first)
+	}
+
+	// Second wait with returned cursor must not immediately re-emit queued_too_long.
+	waitDone := make(chan requestOutcome, 1)
+	go func() {
+		waitDone <- server.handleJobWait(context.Background(), mustJSON(t, protocol.JobWaitParams{
+			JobIDs:        []string{jobID},
+			Cursor:        first.Cursor,
+			TimeoutMS:     1000,
+			QueuedAfterMS: int64((5 * time.Minute) / time.Millisecond),
+		}))
+	}()
+	time.Sleep(25 * time.Millisecond)
+	clockMu.Lock()
+	now = now.Add(2 * time.Second)
+	clockMu.Unlock()
+	server.notifyWaiters()
+	second := waitResultForTest(t, <-waitDone)
+	if !second.TimedOut || len(second.Events) != 0 {
+		t.Fatalf("second queued_too_long wait = %+v, want timed out (suppressed by cursor)", second)
+	}
+	decodedSecond, err := decodeJobWaitCursor(second.Cursor)
+	if err != nil || len(decodedSecond.QueuedNotified) != 1 || decodedSecond.QueuedNotified[0] != jobID {
+		t.Fatalf("second cursor = %+v err=%v, want jobID retained while still queued", decodedSecond, err)
+	}
+
+	// Leaving the queue prunes the job from cursor.QueuedNotified so re-entering the queue emits again.
+	if _, err := store.MarkStarting(jobID); err != nil {
+		t.Fatal(err)
+	}
+	waitDone3 := make(chan requestOutcome, 1)
+	go func() {
+		waitDone3 <- server.handleJobWait(context.Background(), mustJSON(t, protocol.JobWaitParams{
+			JobIDs:        []string{jobID},
+			Cursor:        second.Cursor,
+			TimeoutMS:     1000,
+			QueuedAfterMS: int64((5 * time.Minute) / time.Millisecond),
+		}))
+	}()
+	time.Sleep(25 * time.Millisecond)
+	clockMu.Lock()
+	now = now.Add(2 * time.Second)
+	clockMu.Unlock()
+	server.notifyWaiters()
+	third := waitResultForTest(t, <-waitDone3)
+	if !third.TimedOut {
+		t.Fatalf("running wait = %+v, want timed out", third)
+	}
+	decodedThird, err := decodeJobWaitCursor(third.Cursor)
+	if err != nil || len(decodedThird.QueuedNotified) != 0 {
+		t.Fatalf("third cursor = %+v err=%v, want queued marker pruned after leaving queue", decodedThird, err)
+	}
+
+	// If the job re-enters the queue later, evaluation with third cursor emits queued_too_long again.
+	requeuedEvents, _ := server.evaluateWaitCandidates(
+		[]waitCandidate{{record: record}},
+		protocol.JobWaitParams{QueuedAfterMS: int64((5 * time.Minute) / time.Millisecond)},
+		decodedThird,
+		record.CreatedAt.Add(10*time.Minute),
+	)
+	if len(requeuedEvents) != 1 || requeuedEvents[0].Event != protocol.WaitEventQueuedTooLong {
+		t.Fatalf("requeued events = %+v, want queued_too_long after re-entering queue", requeuedEvents)
 	}
 }
 
@@ -590,6 +686,34 @@ func TestJobWaitProcessGoneRunningAndUnknown(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("job.wait did not wake when running process disappeared")
+		}
+	})
+
+	t.Run("running with unknown liveness does not emit process_gone", func(t *testing.T) {
+		server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+		server.waitPollInterval = 15 * time.Millisecond
+		jobID := submitTaggedJobForWaitTest(t, server, "ws-pg", "req-pg-unk", "fake", nil)
+		store, err := server.ensureJobStore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.MarkStarting(jobID); err != nil {
+			t.Fatal(err)
+		}
+		claim := jobstore.ProcessClaim{PID: 8282, PGID: 8282, StartToken: "unk-tok", Scope: testProcessScope()}
+		if _, err := store.RecordProcessClaim(jobID, claim); err != nil {
+			t.Fatal(err)
+		}
+
+		server.processTable = funcProcessTable(func(int) (engine.ProcessInfo, bool, error) {
+			return engine.ProcessInfo{}, false, errors.New("permission denied")
+		})
+		res := waitResultForTest(t, waitForTest(t, context.Background(), server, protocol.JobWaitParams{
+			JobIDs:    []string{jobID},
+			TimeoutMS: 60,
+		}))
+		if !res.TimedOut || len(res.Events) != 0 {
+			t.Fatalf("unknown liveness wait = %+v, want timed out without process_gone", res)
 		}
 	})
 
@@ -690,13 +814,13 @@ func TestJobWaitDaemonDrainWakesPromptly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wait until handler is admitted before initiating shutdown.
+	// Wait until wait handler is admitted before initiating shutdown.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		server.admissionMu.Lock()
-		handlers := server.handlers
+		waitHandlers := server.waitHandlers
 		server.admissionMu.Unlock()
-		if handlers > 0 {
+		if waitHandlers > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -788,9 +912,9 @@ func TestJobWaitClientDisconnectCancelsHandler(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		server.admissionMu.Lock()
-		handlers := server.handlers
+		waitHandlers := server.waitHandlers
 		server.admissionMu.Unlock()
-		if handlers > 0 {
+		if waitHandlers > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -807,5 +931,189 @@ func TestJobWaitClientDisconnectCancelsHandler(t *testing.T) {
 	case <-serveDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("connection.serve did not exit promptly after client disconnect")
+	}
+}
+
+func TestJobWaitDoesNotBlockStaleBinaryDrain(t *testing.T) {
+	root := shortTestDir(t)
+	server := newTestServer(t, root, Config{
+		Backends:          []engine.Backend{helloBackend{name: "fake"}},
+		IdleTimeout:       time.Hour,
+		IdleCheckInterval: 10 * time.Millisecond,
+	})
+
+	ready := make(chan ServeReadyInfo, 1)
+	server.readyHook = func(info ServeReadyInfo) error {
+		ready <- info
+		return nil
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(serveCtx)
+	}()
+
+	var info ServeReadyInfo
+	select {
+	case info = <-ready:
+	case err := <-serveDone:
+		t.Fatalf("Serve exited before ready: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not become ready")
+	}
+
+	conn, err := net.Dial("unix", info.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+
+	if err := writeFrame(conn, protocol.Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"1"`),
+		Method:  protocol.MethodHello,
+		Params:  mustJSON(t, protocol.HelloParams{ClientProtocolVersion: ProtocolVersion, Token: "test-token"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadBytes('\n'); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeFrame(conn, protocol.Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"2"`),
+		Method:  protocol.MethodJobWait,
+		Params:  mustJSON(t, protocol.JobWaitParams{Tags: map[string]string{"stale": "drain"}, TimeoutMS: 180000}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		server.admissionMu.Lock()
+		waitHandlers := server.waitHandlers
+		handlers := server.handlers
+		server.admissionMu.Unlock()
+		if waitHandlers > 0 {
+			if handlers != 0 {
+				t.Fatalf("s.handlers = %d while only job.wait is running, want 0", handlers)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job.wait handler was not admitted in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	respCh := make(chan protocol.Response, 1)
+	readErrCh := make(chan error, 1)
+	go func() {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			readErrCh <- err
+			return
+		}
+		var resp protocol.Response
+		if err := json.Unmarshal(bytes.TrimSpace(line), &resp); err != nil {
+			readErrCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	// Trigger stale binary detection with zero active jobs while job.wait is blocked.
+	server.mu.Lock()
+	server.executableIdentity.Size++
+	server.mu.Unlock()
+
+	select {
+	case resp := <-respCh:
+		if resp.Error == nil || resp.Error.Data.Code != protocol.ErrorDaemonDraining {
+			t.Fatalf("stale-drain wait response = %+v, want daemon_draining", resp)
+		}
+	case err := <-readErrCh:
+		t.Fatalf("read response error = %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("stale-binary drain did not wake blocked job.wait promptly")
+	}
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve returned error after stale drain: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not exit promptly after stale-binary drain")
+	}
+}
+
+func TestJobWaitPipelinedFrameStillDetectsClientDisconnect(t *testing.T) {
+	server := newTestServer(t, t.TempDir(), Config{Backends: []engine.Backend{helloBackend{name: "fake"}}})
+	jobID := submitTaggedJobForWaitTest(t, server, "ws-pipe", "req-pipe", "fake", nil)
+
+	clientConn, serverConn := net.Pipe()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		(&connection{server: server, conn: serverConn}).serve()
+	}()
+
+	reader := bufio.NewReader(clientConn)
+	if err := writeFrame(clientConn, protocol.Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"1"`),
+		Method:  protocol.MethodHello,
+		Params:  mustJSON(t, protocol.HelloParams{ClientProtocolVersion: ProtocolVersion, Token: "test-token"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadBytes('\n'); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send a long job.wait followed immediately by a pipelined job.get.
+	if err := writeFrame(clientConn, protocol.Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"2"`),
+		Method:  protocol.MethodJobWait,
+		Params:  mustJSON(t, protocol.JobWaitParams{JobIDs: []string{jobID}, TimeoutMS: 180000}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(clientConn, protocol.Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"3"`),
+		Method:  protocol.MethodJobGet,
+		Params:  mustJSON(t, protocol.JobGetParams{JobID: jobID}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		server.admissionMu.Lock()
+		waitHandlers := server.waitHandlers
+		server.admissionMu.Unlock()
+		if waitHandlers > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job.wait handler was not admitted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Closing the client must still cancel job.wait even with the pipelined frame queued.
+	if err := clientConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection.serve did not exit promptly after disconnect with pipelined frame")
 	}
 }
