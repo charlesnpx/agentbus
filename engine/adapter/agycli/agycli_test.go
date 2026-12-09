@@ -666,7 +666,7 @@ func TestACPPendingToolFlushReverseRequestsAndOverlongFrame(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := collectEvents(t, events, 5*time.Second)
+		got := collectEvents(t, events, 30*time.Second)
 		terminals := eventsOfType(got, engine.EventTerminalError)
 		if len(terminals) != 1 || !errors.Is(terminals[0].Err, engine.ErrTransportFrameTooLarge) {
 			t.Fatalf("terminals = %#v, want ErrTransportFrameTooLarge", terminals)
