@@ -19,9 +19,20 @@ repository, CLI binary, and skill.
   active operational guidance for submitting, observing, steering, and managing
   jobs. `install-skill.sh` installs both the `agentbus` binary (`tools`) and
   the `agentbus` skill (`claude`, `codex`, `agy`, or `all`).
-- **Unchanged wire, store, and embedded contracts**: Protocol version 4, the
-  `job.submit` wire schema, bbolt store format 2, and `convo-relay`'s embedded
-  `github.com/charlesnpx/agentbus/engine` surface remain unchanged.
+- **First-party job lineage and observability**: Starting in 0.21.0, Agentbus
+  tracks first-class structural job lineage (`parentJobId`, `rootJobId`,
+  `origin`), isolates caller harness/lineage env at daemon startup while
+  propagating each worker's own `AGENTBUS_*` lineage variables via `EnvOverlay`,
+  auto-detects caller lineage in `agentbus submit` (overridable via
+  `--parent-job`, `--origin-harness`, `--origin-session`), exposes
+  `providerSessionId` and `providerSessionDir` on job records and summaries,
+  adds `--parent-job`/`--root-job`/`--origin-session`/`--tree` to `agentbus
+  status`, and writes lock-free append-only `started`/`terminal` events to
+  `<stateRoot>/lineage.jsonl`.
+- **Unchanged wire, store, and embedded contracts**: Protocol version 4 (with
+  additive optional lineage and provider session locator fields), bbolt store
+  format 2, and `convo-relay`'s embedded `github.com/charlesnpx/agentbus/engine`
+  surface remain backwards-compatible.
 - **Out of scope**: `delegate review`, `delegate adversarial-review`, and
   Witness review workflows are not moved into Agentbus.
 

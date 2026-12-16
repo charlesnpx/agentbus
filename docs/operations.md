@@ -11,16 +11,34 @@ The new default root is nested under the previous default `agentbus` root.
 Follow the [fresh deployment guide](deployment-0.18.md) before archiving or
 removing older state; deleting the parent after v2 is created deletes v2 too.
 
-The root contains the owner-only token, socket, `jobs.db`, diagnostic logs,
-results under `artifacts`, and Codex homes under `sessions/codex/<root-job-id>`.
+The root contains the owner-only token, socket, `jobs.db`, `lineage.jsonl`,
+diagnostic logs, results under `artifacts`, and Codex homes under
+`sessions/codex/<root-job-id>`.
 The bbolt store has meta, requests, and jobs buckets. Its immutable `ownerRoot`
 records the canonical root path. A copied or moved database, unsupported or
 corrupt format, missing ownership metadata, or missing database alongside owned
 data stops startup without rebinding or deleting the data. Do not hand-edit a
 live store; inspect a stopped copy with offline tooling.
 
-Agentbus inherits ordinary environment settings and does not create job-private
-build caches or temporary trees. It uses the caller's selected workspace.
+`<stateRoot>/lineage.jsonl` (mode `0600`) is a lock-free append-only JSONL log
+of `started` and `terminal` job events written by the daemon. Each line records
+event type, timestamp, `jobId`, `backend`, `state`, `cwd`, job timestamps,
+lineage (`parentJobId`, `rootJobId`, `origin`), and provider session locators
+(`providerSessionId`, `providerSessionDir`) without prompts or result bodies.
+External observers can tail or scan `lineage.jsonl` without opening `jobs.db`,
+and `agentbus prune` preserves it.
+
+Agentbus unsets caller harness and Agentbus lineage environment variables at
+daemon startup (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
+`ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_ROOT_CONVERSATION_ID`,
+`ANTIGRAVITY_TRAJECTORY_ID`, `AGENTBUS_JOB_ID`, `AGENTBUS_PARENT_JOB_ID`,
+`AGENTBUS_ORIGIN_HARNESS`, `AGENTBUS_ORIGIN_SESSION_ID`) so a daemon started
+from an agent session does not leak the starter's identity into unrelated
+workers. Each worker then receives its own `AGENTBUS_JOB_ID` (plus
+`AGENTBUS_PARENT_JOB_ID` and `AGENTBUS_ORIGIN_HARNESS`/`AGENTBUS_ORIGIN_SESSION_ID`
+when present) through `EnvOverlay`. Agentbus inherits ordinary environment
+settings and does not create job-private build caches or temporary trees. It
+uses the caller's selected workspace.
 Codex homes are private conversation state. When present in the daemon's
 `CODEX_HOME` or `~/.codex`, `auth.json` is symlinked and `config.toml` is
 copied as a `0600` regular file with top-level `model`, `model_provider`, and
@@ -43,7 +61,7 @@ command previews eligible cleanup, and `--apply` removes:
 - unretained, sessionless, discarded, or orphaned clean Codex session homes
   past their retention age (`codex_session`).
 
-Job records, request bindings, authoritative results, active or
+Job records, request bindings, `lineage.jsonl`, authoritative results, active or
 cleanup-uncertain homes, and retained non-discarded conversation homes are
 preserved. Completed-job diagnostics expire after seven days and failed,
 canceled, or unknown-job diagnostics after 30 days by default. Retained sessions
