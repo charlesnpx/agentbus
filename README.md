@@ -7,16 +7,33 @@ jobs, supervises their process groups, and exposes a small JSON-RPC interface.
 
 Agentbus depends on nothing in the delegate/convo-relay/witness set.
 
-`delegate` imports `github.com/charlesnpx/agentbus/client`, pins a released
-Agentbus version; changes to the client API require coordinated consumer updates.
+`delegate` is deprecated; generic task submission and the operator/agent skill
+now live directly in Agentbus (starting in 0.21.0).
 
 `convo-relay` embeds `github.com/charlesnpx/agentbus/engine` and its adapters;
 changes to those packages or their APIs can break its build.
 
-Version 0.18.0 serves protocol version 4 and uses store format 2. The published
+Version 0.21.0 serves protocol version 4 and uses store format 2. The published
 contract is [docs/protocol.md](docs/protocol.md). See
 [docs/deployment-0.18.md](docs/deployment-0.18.md) for fresh deployment and
 [docs/operations.md](docs/operations.md) for ongoing operation.
+
+## Installation
+
+Install the `agentbus` binary and first-party `agentbus` skill (`claude`,
+`codex`, and `agy`) through `mise-en-place`:
+
+~~~sh
+mise-en-place install agentbus
+~~~
+
+Or run the delegated installer directly from this repository:
+
+~~~sh
+./install-skill.sh --install --target all --json
+~~~
+
+`--target` accepts `claude`, `codex`, `agy`, `tools`, or `all`.
 
 ## CLI
 
@@ -25,7 +42,8 @@ agentbus version | --version | -V [--json]
 agentbus --help
 agentbus backends [--json]
 agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]
-agentbus status [<job-id>] [--tag <key=value>] [--state <state>] [--workspace-key <key>] [--limit <n>] [--before <cursor> | --all] [--json]
+agentbus submit --backend <name> --prompt-file <path|-> [--cwd <abs-path>] [--workspace-key <key>] [--intent inspect|edit] [--no-steer] [--model <id>] [--effort <level>] [--timeout <duration>] [--schema-file <path>] [--request-id <id>] [--resume <job-id>] [--retain-session] [--parent-job <job-id>] [--origin-harness <name>] [--origin-session <id>] [--tag <key=value>]... [--json]
+agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--parent-job <job-id>] [--root-job <job-id>] [--origin-session <session-id>] [--tree] [--limit <n>] [--before <cursor> | --all] [--json]
 agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]
 agentbus transcript <job-id> [--follow] [--kind <kind>] [--since <timestamp>] [--since-ordinal <n>] [--last <n>] [--limit <n>] [--json]
 agentbus result <job-id> [--wait [--wait-timeout <duration>]] [--json]
@@ -51,6 +69,13 @@ agentbus status --all
 
 `job.list` keeps its existing unbounded behavior for client callers that omit
 `limit`; the CLI sends a limit by default. `--all` explicitly omits that limit.
+
+`agentbus status` supports structural lineage filtering (`--parent-job`,
+`--root-job`, `--origin-session`) and ASCII tree rendering (`--tree`). In list
+mode, `--tree` omits the 50-job default limit unless `--limit` is passed so
+trees are not silently severed. With a positional `<job-id>`, `agentbus status
+<job-id> --tree` resolves the job's `rootJobId` and renders its full tree (or
+emits `JobListResult` with `--json`).
 
 `agentbus wait` blocks until a watched job (selected by job IDs or by
 `--workspace-key` / `--tag`) triggers an event or `--timeout` expires. It exits
@@ -84,9 +109,50 @@ Repeatable filters such as `--tag` and `--state` keep accepting multiple values.
 Successful status and transcript reads exit zero for every stored job state;
 result and cancellation commands use the outcome codes in the operations guide.
 
-Delegate submits tasks and reviews through the typed `job.submit` method;
-Agentbus provides status, result, cancel, and steer commands. There is no
-Agentbus CLI submit command.
+### Submit
+
+`agentbus submit` prepares a `job.submit` request, validates flags, prompt
+bytes, `--schema-file` JSON, and the 4 MiB JSON-RPC frame limit before
+connecting to the daemon, and always writes one JSON receipt line to stdout
+(`--json` is accepted as a no-op). Diagnostics, queued-position notices, and
+failure details (always including `requestId` once resolved) go to stderr.
+
+~~~sh
+agentbus submit --backend codex --cwd /abs/path/to/repo \
+  --intent inspect --timeout 15m --tag run=example \
+  --prompt-file /path/to/prompt.txt --request-id example-1
+~~~
+
+- `--backend <name>` and `--prompt-file <path|->` are required (`-` reads
+  stdin).
+- `--cwd <abs-path>` defaults to the current working directory. `--workspace-key
+  <key>` is optional and defaults to `agentbus-v1-<sha256>` derived from the
+  canonical `--cwd`.
+- `--intent inspect|edit` defaults to `inspect`. Tasks submitted through
+  `agentbus submit` are steerable unless `--no-steer` is set.
+- Optional `--model`, `--effort`, `--timeout` (default 2h, `0`/`0s` unlimited,
+  positive values up to 4h with explicit units), `--schema-file`,
+  `--request-id`, `--resume <job-id>`, `--retain-session`, `--parent-job`,
+  `--origin-harness`, `--origin-session`, and repeatable `--tag <key=value>`
+  map to `TaskSpec`. When omitted, `--parent-job` defaults to `$AGENTBUS_JOB_ID`,
+  and origin is auto-detected from `$AGENTBUS_ORIGIN_HARNESS` +
+  `$AGENTBUS_ORIGIN_SESSION_ID`, calling harness env (`CLAUDE_CODE_SESSION_ID`,
+  `CODEX_THREAD_ID`, `ANTIGRAVITY_ROOT_CONVERSATION_ID` /
+  `ANTIGRAVITY_CONVERSATION_ID`), or Claude Code ancestor session files under
+  `$HOME/.claude/sessions/<pid>.json`. `--origin-harness` and
+  `--origin-session` must be supplied together when set explicitly.
+- For idempotent replay after an ambiguous failure, reuse the same
+  `--request-id`, logical workspace, and immutable task specification; a
+  matching replay returns the existing job with `deduplicated: true`. `agentbus
+  submit` never retries automatically.
+- `agentbus task` is a deprecated alias that forwards to `agentbus submit` and
+  prints a one-line deprecation notice to stderr on execution (silent on
+  `--help`).
+
+Exit codes for `agentbus submit`: `0` admitted, `1` input/content/backend/RPC/transport/receipt
+error (including missing or ineligible `--resume` targets, which return
+`invalid_task_spec`), `2` invalid CLI usage, `11` daemon startup failure, `19`
+`queue_full`.
 
 The daemon runs at most 12 jobs at once and 12 per backend by default, and keeps
 up to 64 additional jobs waiting. These are starting values, not measured
@@ -166,8 +232,19 @@ provider to make only the requested changes. Both use the same host execution
 policy. Intent is an instruction, not a filesystem, network, credential, or
 tool-permission boundary; host and provider restrictions can still apply.
 
-Agentbus inherits the daemon environment, applies adapter values, then the
-session's `EnvOverlay`. It does not create per-job build caches or override
+Agentbus inherits the daemon environment after unsetting caller harness and
+Agentbus lineage variables at daemon startup (`CLAUDE_CODE_SESSION_ID`,
+`CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
+`ANTIGRAVITY_ROOT_CONVERSATION_ID`, `ANTIGRAVITY_TRAJECTORY_ID`,
+`AGENTBUS_JOB_ID`, `AGENTBUS_PARENT_JOB_ID`, `AGENTBUS_ORIGIN_HARNESS`,
+`AGENTBUS_ORIGIN_SESSION_ID`), then applies adapter values and the session's
+`EnvOverlay`, which injects each worker's own `AGENTBUS_JOB_ID` (plus
+`AGENTBUS_PARENT_JOB_ID` and `AGENTBUS_ORIGIN_HARNESS`/`AGENTBUS_ORIGIN_SESSION_ID`
+when present). Nested submissions from a worker inherit that lineage
+automatically. The daemon also appends lock-free `started` and `terminal`
+lineage events (IDs, timestamps, lineage, and provider session locators; no
+prompts or results) to `<stateRoot>/lineage.jsonl` (mode `0600`), which
+`agentbus prune` preserves. It does not create per-job build caches or override
 normal cache, temp, or Go proxy settings. The caller selects the workspace and
 must provide separate mutable workspaces when concurrent edits could conflict.
 
@@ -195,12 +272,16 @@ start, and is distinct from those observations. **Requested is not executed**: p
 the evidence of what was observed, and it may be absent.
 
 Detailed job.get responses and `agentbus status <job-id>` expose `deadline`
-and `remainingMs` for running jobs with a finite timeout, plus
+and `remainingMs` for running jobs with a finite timeout, `parentJobId`,
+`rootJobId`, `origin`, `providerSessionId`, and `providerSessionDir` when
+present (also projected on `job.list` summaries), plus
 `resumable: {eligible, reason}` derived from the existing session and retention
 rules. Failed, canceled, and unknown terminal jobs keep their backend session
-without `--retain-session`; completed jobs require session retention. Resume
-eligibility requires a recorded backend session ID, which is not exposed on the
-job record. The human-readable `reason` names the retention rule that applied.
+without `--retain-session`; completed jobs require session retention.
+`providerSessionId` and `providerSessionDir` are exposed on job records and
+summaries for inspection and correlation, while resume eligibility remains
+governed by `resumable` and `retainSession`. The human-readable `reason` names
+the retention rule that applied.
 **Eligible is not guaranteed**: the provider may still reject a resume.
 The default execution deadline is two hours for both intents; an explicit
 `timeoutMs: 0` is unlimited. A finite job may receive one best-effort deadline

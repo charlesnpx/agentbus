@@ -65,10 +65,12 @@ type app struct {
 	backends       []engine.Backend
 	daemonLauncher func(context.Context, daemonlaunch.Options) (daemonlaunch.Result, error)
 	clientConnect  func(context.Context, agentclient.Options) (protocolClient, error)
+	lineageEnv     *submitLineageEnv
 }
 
 type protocolClient interface {
 	BackendInspect(context.Context, agentclient.BackendInspectParams) (agentclient.BackendInspectResult, error)
+	JobSubmit(context.Context, agentclient.JobSubmitParams) (agentclient.JobSubmitResult, error)
 	JobGet(context.Context, agentclient.JobGetParams) (agentclient.JobGetResult, error)
 	JobList(context.Context, agentclient.JobListParams) (agentclient.JobListResult, error)
 	JobWait(context.Context, agentclient.JobWaitParams) (agentclient.JobWaitResult, error)
@@ -153,6 +155,10 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 		return a.runBackends(ctx, args[1:], out, errOut)
 	case "serve":
 		return a.runServe(ctx, args[1:], errOut)
+	case "submit":
+		return a.runSubmit(ctx, args[1:], stdin, out, errOut, false)
+	case "task":
+		return a.runSubmit(ctx, args[1:], stdin, out, errOut, true)
 	case "status":
 		return a.runStatus(ctx, args[1:], out, errOut)
 	case "wait":
@@ -176,7 +182,7 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 
 func knownCommand(command string) bool {
 	switch command {
-	case "version", "backends", "serve", "status", "wait", "transcript", "result", "cancel", "prune", "steer", "session":
+	case "version", "backends", "serve", "submit", "task", "status", "wait", "transcript", "result", "cancel", "prune", "steer", "session":
 		return true
 	default:
 		return false
@@ -202,8 +208,13 @@ func printCommandHelp(out io.Writer, command string) {
 		fmt.Fprintln(out, "Usage: agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]")
 		fmt.Fprintln(out, "Automatic pruning of expired diagnostics, transient Codex caches, and aged unretained or discarded Codex homes runs after readiness and every 24h; --prune-interval 0 disables it.")
 		fmt.Fprintln(out, "New job.submit requests are rejected with backend_unavailable when the state-root filesystem has less than 64 MiB free.")
+	case "submit":
+		printSubmitHelp(out)
+	case "task":
+		fmt.Fprintln(out, `Note: "agentbus task" is a deprecated alias for "agentbus submit".`)
+		printSubmitHelp(out)
 	case "status":
-		fmt.Fprintln(out, "Usage: agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]")
+		fmt.Fprintln(out, "Usage: agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--parent-job <job-id>] [--root-job <job-id>] [--origin-session <session-id>] [--tree] [--limit <n>] [--before <cursor> | --all] [--json]")
 	case "wait":
 		fmt.Fprintln(out, "Usage: agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]")
 		fmt.Fprintln(out, "Blocks until a matching job event occurs or --timeout expires. Exits 0 on events or normal timeout.")
@@ -478,6 +489,10 @@ func (a *app) runStatus(ctx context.Context, args []string, out, errOut io.Write
 	fs := newCommandFlagSet("status", errOut)
 	jsonOut := fs.Bool("json", false, "emit the protocol response")
 	workspaceKey := fs.String("workspace-key", "", "filter list by submitter workspace key")
+	parentJob := fs.String("parent-job", "", "filter list by direct parent job ID")
+	rootJob := fs.String("root-job", "", "filter list by root job ID")
+	originSession := fs.String("origin-session", "", "filter list by origin session ID")
+	tree := fs.Bool("tree", false, "render jobs as an ASCII lineage tree")
 	limit := fs.Int("limit", cliStatusDefaultLimit, "limit list results (default 50 newest jobs)")
 	before := fs.String("before", "", "continue a truncated list from its nextCursor")
 	all := fs.Bool("all", false, "list all matching jobs")
@@ -498,9 +513,10 @@ func (a *app) runStatus(ctx context.Context, args []string, out, errOut io.Write
 	limitSet := transcriptFlagSet(fs, "limit")
 	beforeSet := transcriptFlagSet(fs, "before")
 	listFlagsSet := transcriptFlagSet(fs, "workspace-key") || transcriptFlagSet(fs, "tag") || transcriptFlagSet(fs, "state") ||
+		transcriptFlagSet(fs, "parent-job") || transcriptFlagSet(fs, "root-job") || transcriptFlagSet(fs, "origin-session") ||
 		limitSet || beforeSet || transcriptFlagSet(fs, "all")
 	if jobID != "" && listFlagsSet {
-		return usageError(errOut, "--workspace-key, --tag, --state, --limit, --before, and --all apply only without a job ID")
+		return usageError(errOut, "--workspace-key, --tag, --state, --parent-job, --root-job, --origin-session, --limit, --before, and --all apply only without a job ID")
 	}
 	if *all && (limitSet || beforeSet) {
 		return usageError(errOut, "--all cannot be combined with --limit or --before")
@@ -511,12 +527,14 @@ func (a *app) runStatus(ctx context.Context, args []string, out, errOut io.Write
 	var listParams agentclient.JobListParams
 	if jobID == "" {
 		var err error
-		listParams, err = a.statusListParams(*workspaceKey, tagValues, stateValues)
+		listParams, err = a.statusListParams(*workspaceKey, *parentJob, *rootJob, *originSession, tagValues, stateValues)
 		if err != nil {
 			return commandError(errOut, fmt.Errorf("status list parameters: %w", err))
 		}
 		if !*all {
-			listParams.Limit = *limit
+			if !*tree || limitSet {
+				listParams.Limit = *limit
+			}
 			listParams.Cursor = *before
 		}
 	}
@@ -533,22 +551,26 @@ func (a *app) runStatus(ctx context.Context, args []string, out, errOut io.Write
 		if *jsonOut {
 			return writeOrError(out, errOut, list)
 		}
-		for _, summary := range list.Jobs {
-			printJobSummary(out,
-				summary.JobID,
-				summary.State,
-				summary.Backend,
-				summary.Cleanup,
-				summary.CreatedAt,
-				summary.QueuedAt,
-				summary.FailureClass,
-				summary.Contract,
-				summary.Tags,
-				summary.ItemCount,
-				summary.LastItemAt,
-				summary.LastActivityAt,
-				summary.Liveness,
-			)
+		if *tree {
+			printJobTree(out, list.Jobs)
+		} else {
+			for _, summary := range list.Jobs {
+				printJobSummary(out,
+					summary.JobID,
+					summary.State,
+					summary.Backend,
+					summary.Cleanup,
+					summary.CreatedAt,
+					summary.QueuedAt,
+					summary.FailureClass,
+					summary.Contract,
+					summary.Tags,
+					summary.ItemCount,
+					summary.LastItemAt,
+					summary.LastActivityAt,
+					summary.Liveness,
+				)
+			}
 		}
 		if list.Truncated {
 			fmt.Fprintf(errOut, "agentbus: status list truncated; continue with --before <cursor> --limit %d (nextCursor=%s)\n", *limit, list.NextCursor)
@@ -560,6 +582,21 @@ func (a *app) runStatus(ctx context.Context, args []string, out, errOut io.Write
 	if err != nil {
 		return protocolCommandError(errOut, "status", err)
 	}
+	if *tree {
+		rootID := record.RootJobID
+		if rootID == "" {
+			rootID = record.JobID
+		}
+		list, err := client.JobList(ctx, agentclient.JobListParams{RootJobID: rootID})
+		if err != nil {
+			return protocolCommandError(errOut, "status", err)
+		}
+		if *jsonOut {
+			return writeOrError(out, errOut, list)
+		}
+		printJobTree(out, list.Jobs)
+		return cliExitSuccess
+	}
 	if *jsonOut {
 		if code := writeOrError(out, errOut, record); code != 0 {
 			return code
@@ -570,7 +607,7 @@ func (a *app) runStatus(ctx context.Context, args []string, out, errOut io.Write
 	return cliExitSuccess
 }
 
-func (a *app) statusListParams(workspaceKey string, tagValues, stateValues []string) (agentclient.JobListParams, error) {
+func (a *app) statusListParams(workspaceKey, parentJobID, rootJobID, originSessionID string, tagValues, stateValues []string) (agentclient.JobListParams, error) {
 	tags, err := parseTagFilters(tagValues)
 	if err != nil {
 		return agentclient.JobListParams{}, err
@@ -579,7 +616,14 @@ func (a *app) statusListParams(workspaceKey string, tagValues, stateValues []str
 	if err != nil {
 		return agentclient.JobListParams{}, err
 	}
-	return agentclient.JobListParams{WorkspaceKey: workspaceKey, Tags: tags, States: states}, nil
+	return agentclient.JobListParams{
+		WorkspaceKey:    workspaceKey,
+		ParentJobID:     parentJobID,
+		RootJobID:       rootJobID,
+		OriginSessionID: originSessionID,
+		Tags:            tags,
+		States:          states,
+	}, nil
 }
 
 func (a *app) runWait(ctx context.Context, args []string, out, errOut io.Writer) int {
@@ -1514,6 +1558,21 @@ func printJobRecordStatus(out io.Writer, record agentclient.JobGetResult) {
 	if record.Selection != nil {
 		fmt.Fprintf(out, " model.selected=%q effort.selected=%q", record.Selection.Model, record.Selection.Effort)
 	}
+	if record.ParentJobID != "" {
+		fmt.Fprintf(out, " parentJobId=%s", record.ParentJobID)
+	}
+	if record.RootJobID != "" {
+		fmt.Fprintf(out, " rootJobId=%s", record.RootJobID)
+	}
+	if record.Origin != nil && (record.Origin.Harness != "" || record.Origin.SessionID != "") {
+		fmt.Fprintf(out, " origin=%s:%s", record.Origin.Harness, record.Origin.SessionID)
+	}
+	if record.ProviderSessionID != "" {
+		fmt.Fprintf(out, " providerSessionId=%s", record.ProviderSessionID)
+	}
+	if record.ProviderSessionDir != "" {
+		fmt.Fprintf(out, " providerSessionDir=%s", record.ProviderSessionDir)
+	}
 	fmt.Fprintln(out)
 	for _, steer := range record.Steers {
 		fmt.Fprintf(out, "steer.messageId=%s status=%s", steer.MessageID, steer.Status)
@@ -1522,6 +1581,70 @@ func printJobRecordStatus(out io.Writer, record agentclient.JobGetResult) {
 		}
 		fmt.Fprintf(out, " time=%s\n", humanTime(steer.Time))
 	}
+}
+
+func printJobTree(out io.Writer, jobs []agentclient.JobSummaryWire) {
+	if len(jobs) == 0 {
+		return
+	}
+	byID := make(map[string]struct{}, len(jobs))
+	for _, job := range jobs {
+		byID[job.JobID] = struct{}{}
+	}
+	children := make(map[string][]agentclient.JobSummaryWire)
+	roots := make([]agentclient.JobSummaryWire, 0)
+	for _, job := range jobs {
+		if job.ParentJobID != "" {
+			if _, exists := byID[job.ParentJobID]; exists {
+				children[job.ParentJobID] = append(children[job.ParentJobID], job)
+				continue
+			}
+		}
+		roots = append(roots, job)
+	}
+	sortJobSummariesAsc(roots)
+	for parentID := range children {
+		sortJobSummariesAsc(children[parentID])
+	}
+
+	var renderChildren func(parent agentclient.JobSummaryWire, prefix string)
+	renderChildren = func(parent agentclient.JobSummaryWire, prefix string) {
+		kids := children[parent.JobID]
+		for i, child := range kids {
+			connector := "|-- "
+			childPrefix := prefix + "|   "
+			if i == len(kids)-1 {
+				connector = "`-- "
+				childPrefix = prefix + "    "
+			}
+			fmt.Fprintf(out, "%s%s%s\n", prefix, connector, formatJobTreeNode(child, parent.Origin))
+			renderChildren(child, childPrefix)
+		}
+	}
+
+	for _, root := range roots {
+		fmt.Fprintln(out, formatJobTreeNode(root, nil))
+		renderChildren(root, "")
+	}
+}
+
+func sortJobSummariesAsc(jobs []agentclient.JobSummaryWire) {
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+			return jobs[i].JobID < jobs[j].JobID
+		}
+		return jobs[i].CreatedAt.Before(jobs[j].CreatedAt)
+	})
+}
+
+func formatJobTreeNode(job agentclient.JobSummaryWire, parentOrigin *protocol.JobOrigin) string {
+	line := fmt.Sprintf("%s backend=%s state=%s", job.JobID, job.Backend, job.State)
+	if job.Origin != nil && (job.Origin.Harness != "" || job.Origin.SessionID != "") {
+		if parentOrigin == nil || parentOrigin.Harness != job.Origin.Harness || parentOrigin.SessionID != job.Origin.SessionID {
+			line += fmt.Sprintf(" origin=%s:%s", job.Origin.Harness, job.Origin.SessionID)
+		}
+	}
+	return line
 }
 
 func printLogPathTruncationStatus(out io.Writer, stream, path string, truncated *bool) {
@@ -1880,7 +2003,8 @@ func printRootHelp(out io.Writer) {
   agentbus version | --version | -V [--json]
   agentbus backends [--json]
   agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]
-  agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]
+  agentbus submit --backend <name> --prompt-file <path|-> [--cwd <abs-path>] [--workspace-key <key>] [--intent inspect|edit] [--no-steer] [--model <id>] [--effort <level>] [--timeout <duration>] [--schema-file <path>] [--request-id <id>] [--resume <job-id>] [--retain-session] [--parent-job <job-id>] [--origin-harness <name>] [--origin-session <id>] [--tag <key=value>]... [--json]
+  agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--parent-job <job-id>] [--root-job <job-id>] [--origin-session <session-id>] [--tree] [--limit <n>] [--before <cursor> | --all] [--json]
   agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]
   agentbus transcript <job-id> [--follow] [--kind <kind>]... [--last <n>] [--since <rfc3339>] [--since-ordinal <n>] [--limit <n>] [--json]
   agentbus result <job-id> [--wait [--wait-timeout <duration>]] [--json]
@@ -1906,10 +2030,10 @@ Status and transcript reads exit zero when successful. Result and cancel exit co
 Steering exit codes: rejected=17, delivery-unknown=18.
 Session discard permanently revokes resume for the whole Codex conversation.
 Set AGENTBUS_NO_AUTOSTART=1 to prevent clients from starting a daemon.
-Submit tasks through Delegate or the typed client. Inspect and edit share one
-host execution policy; inspect is an instruction, not a permissions boundary.
-Inspect can use ordinary build/test artifacts, caches, temporary files, and
-local services.
+Submit tasks with agentbus submit (deprecated alias: agentbus task) or the
+typed client. Inspect and edit share one host execution policy; inspect is an
+instruction, not a permissions boundary. Inspect can use ordinary build/test
+artifacts, caches, temporary files, and local services.
 `)
 }
 

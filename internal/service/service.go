@@ -158,6 +158,7 @@ type Server struct {
 
 	pruneMu       sync.Mutex
 	pruneInterval time.Duration
+	lineageMu     sync.Mutex
 
 	// processTable, processGroups, and processGroupGoneFn are the service's restart-recovery
 	// dependencies. They deliberately live here instead of in jobstore: the

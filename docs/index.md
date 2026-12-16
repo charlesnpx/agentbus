@@ -10,5 +10,5 @@
   backend profiles.
 - [Deletion review for 0.18](deletion-review-0.18.md) — removed paths and the
   reasons for retaining related current behavior.
-- [ADR index](adr/README.md) — the current ADR and the historical decision
+- [ADR index](adr/README.md) — the current ADRs and the historical decision
   record.

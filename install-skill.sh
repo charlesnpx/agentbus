@@ -73,7 +73,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --target)
-      [[ $# -ge 2 ]] || die "--target requires tools or all"
+      [[ $# -ge 2 ]] || die "--target requires claude, codex, agy, tools, or all"
       TARGET=$2
       shift 2
       ;;
@@ -86,7 +86,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      printf 'Usage: %s [--plan|--install|--uninstall] --target tools|all [--json] [--install-root <abs>]\n' "$0" >&2
+      printf 'Usage: %s [--plan|--install|--uninstall] --target claude|codex|agy|tools|all [--json] [--install-root <abs>]\n' "$0" >&2
       exit 0
       ;;
     *)
@@ -100,9 +100,8 @@ if [[ -z "$OPERATION" ]]; then
 fi
 
 case "$TARGET" in
-  tools|all) ;;
-  claude|codex|agy) die "--target $TARGET has no skills in v1; use --target tools" ;;
-  *) die "--target must be tools or all" ;;
+  claude|codex|agy|tools|all) ;;
+  *) die "--target must be claude, codex, agy, tools, or all" ;;
 esac
 
 if [[ -n "$INSTALL_ROOT_ARG" && "$INSTALL_ROOT_ARG" != /* ]]; then
@@ -149,11 +148,45 @@ resolve_root() {
 }
 
 ROOT=$(resolve_root)
-TOOL_PATH="$ROOT/.local/bin/agentbus"
+SKILL_SRC="$REPO_ROOT/skills/agentbus/SKILL.md"
 
-tools_requested() {
-  [[ "$TARGET" == "tools" || "$TARGET" == "all" ]]
+case "$TARGET" in
+  all) TARGETS=(tools claude codex agy) ;;
+  *) TARGETS=("$TARGET") ;;
+esac
+
+target_path() {
+  local codex_home
+  case "$1" in
+    tools)
+      printf '%s\n' "$ROOT/.local/bin/agentbus"
+      ;;
+    claude)
+      printf '%s\n' "$ROOT/.claude/skills/agentbus/SKILL.md"
+      ;;
+    codex)
+      if [[ -z "$INSTALL_ROOT_ARG" && -n "${CODEX_HOME:-}" ]]; then
+        codex_home=$CODEX_HOME
+        [[ "$codex_home" == /* ]] || die "CODEX_HOME must be absolute"
+        codex_home=$(trim_trailing_slash "$codex_home")
+        printf '%s/skills/agentbus/SKILL.md\n' "$codex_home"
+      else
+        printf '%s\n' "$ROOT/.codex/skills/agentbus/SKILL.md"
+      fi
+      ;;
+    agy)
+      printf '%s\n' "$ROOT/.gemini/config/skills/agentbus/SKILL.md"
+      ;;
+  esac
 }
+
+TARGET_PATHS=()
+TARGET_SHAS=()
+for ((i = 0; i < ${#TARGETS[@]}; i++)); do
+  path=$(target_path "${TARGETS[$i]}")
+  TARGET_PATHS[$i]=$path
+  TARGET_SHAS[$i]=""
+done
 
 sha256_file() {
   local path=$1
@@ -296,9 +329,7 @@ live_install_root() {
 
 
 report_live_daemon_upgrade() {
-  [[ "$OPERATION" == "install" ]] || return 0
-  tools_requested || return 0
-
+  local tool_path=$1
   local live_root
   live_root=$(live_install_root) || return 0
   # mise-en-place invokes delegated installers with a temporary
@@ -312,77 +343,83 @@ report_live_daemon_upgrade() {
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     command=$(ps -p "$pid" -o command= 2>/dev/null || true)
     command=${command#"${command%%[![:space:]]*}"}
-    if [[ "$command" != "$TOOL_PATH serve" && "$command" != "$TOOL_PATH serve "* ]]; then
+    if [[ "$command" != "$tool_path serve" && "$command" != "$tool_path serve "* ]]; then
       continue
     fi
     matched=1
     add_warning "running agentbus daemon (pid $pid) will drain accepted work and exit when its binary becomes stale; the next ordinary client can start the selected binary"
   done
   if [[ $matched -eq 0 ]]; then
-    add_warning "no matching running agentbus daemon found at $TOOL_PATH"
+    add_warning "no matching running agentbus daemon found at $tool_path"
   fi
 }
 
-TOOL_SHA=""
+install_skill() {
+  local dest=$1
+  [[ -f "$SKILL_SRC" ]] || die "skill source not found: $SKILL_SRC"
+  mkdir -p -- "$(dirname -- "$dest")"
+  cp -- "$SKILL_SRC" "$dest"
+  chmod 0644 "$dest"
+}
+
+uninstall_skill() {
+  local path=$1
+  rm -rf -- "$(dirname -- "$path")"
+}
 
 case "$OPERATION" in
   plan)
     ;;
-  install)
-    if tools_requested; then
-      install_agentbus "$TOOL_PATH"
-      TOOL_SHA=$(sha256_file "$TOOL_PATH")
-      [[ -n "$TOOL_SHA" ]] || die "failed to compute sha256 for $TOOL_PATH"
-      report_live_daemon_upgrade
-    fi
-    ;;
-  uninstall)
-    if tools_requested; then
-      rm -f -- "$TOOL_PATH"
-    fi
+  install|uninstall)
+    for ((i = 0; i < ${#TARGETS[@]}; i++)); do
+      name=${TARGETS[$i]}
+      path=${TARGET_PATHS[$i]}
+      if [[ "$OPERATION" == "install" ]]; then
+        if [[ "$name" == "tools" ]]; then
+          install_agentbus "$path"
+          report_live_daemon_upgrade "$path"
+        else
+          install_skill "$path"
+        fi
+        sha=$(sha256_file "$path")
+        [[ -n "$sha" ]] || die "failed to compute sha256 for $path"
+        TARGET_SHAS[$i]=$sha
+      elif [[ "$name" == "tools" ]]; then
+        rm -f -- "$path"
+      else
+        uninstall_skill "$path"
+      fi
+    done
     ;;
   *)
     die "unsupported operation: $OPERATION"
     ;;
 esac
 
-
 print_warnings() {
   printf '[%s]' "$WARNINGS_JSON"
 }
 
-print_tool_file() {
-  printf '{"path":"%s"' "$(json_escape "$TOOL_PATH")"
-  if [[ -n "$TOOL_SHA" ]]; then
-    printf ',"sha256":"%s"' "$(json_escape "$TOOL_SHA")"
+print_file() {
+  local path=$1
+  local sha=${2:-}
+  printf '{"path":"%s"' "$(json_escape "$path")"
+  if [[ -n "$sha" ]]; then
+    printf ',"sha256":"%s"' "$(json_escape "$sha")"
   fi
   printf '}'
 }
 
-print_target() {
-  local name=$1
-  printf '"%s":{"files":[' "$(json_escape "$name")"
-  if [[ "$name" == "tools" ]]; then
-    print_tool_file
-  fi
-  printf ']}'
-}
-
 print_targets() {
-  local names=()
-  local first=1
-  local name
-  case "$TARGET" in
-    all) names=(tools) ;;
-    *) names=("$TARGET") ;;
-  esac
+  local i
   printf '{'
-  for name in "${names[@]}"; do
-    if [[ $first -eq 0 ]]; then
+  for ((i = 0; i < ${#TARGETS[@]}; i++)); do
+    if [[ $i -gt 0 ]]; then
       printf ','
     fi
-    first=0
-    print_target "$name"
+    printf '"%s":{"files":[' "$(json_escape "${TARGETS[$i]}")"
+    print_file "${TARGET_PATHS[$i]}" "${TARGET_SHAS[$i]}"
+    printf ']}'
   done
   printf '}'
 }

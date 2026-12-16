@@ -1,7 +1,8 @@
 # Agentbus operations
 
-This runbook covers Agentbus 0.18.0, protocol 4, and format 2 on macOS and
-Linux. Stop the previous daemon and select a fresh state root before upgrading;
+This runbook covers Agentbus 0.21.0 (protocol 4 and store format 2, introduced
+in 0.18.0) on macOS and Linux. Stop the previous daemon and select a fresh
+state root before upgrading;
 there is no migration or import of old jobs, bindings, results, or sessions.
 The default root is `$XDG_STATE_HOME/agentbus/v2`, or
 `~/.local/state/agentbus/v2` when XDG_STATE_HOME is unset. An explicit
@@ -10,16 +11,34 @@ The new default root is nested under the previous default `agentbus` root.
 Follow the [fresh deployment guide](deployment-0.18.md) before archiving or
 removing older state; deleting the parent after v2 is created deletes v2 too.
 
-The root contains the owner-only token, socket, `jobs.db`, diagnostic logs,
-results under `artifacts`, and Codex homes under `sessions/codex/<root-job-id>`.
+The root contains the owner-only token, socket, `jobs.db`, `lineage.jsonl`,
+diagnostic logs, results under `artifacts`, and Codex homes under
+`sessions/codex/<root-job-id>`.
 The bbolt store has meta, requests, and jobs buckets. Its immutable `ownerRoot`
 records the canonical root path. A copied or moved database, unsupported or
 corrupt format, missing ownership metadata, or missing database alongside owned
 data stops startup without rebinding or deleting the data. Do not hand-edit a
 live store; inspect a stopped copy with offline tooling.
 
-Agentbus inherits ordinary environment settings and does not create job-private
-build caches or temporary trees. It uses the caller's selected workspace.
+`<stateRoot>/lineage.jsonl` (mode `0600`) is a lock-free append-only JSONL log
+of `started` and `terminal` job events written by the daemon. Each line records
+event type, timestamp, `jobId`, `backend`, `state`, `cwd`, job timestamps,
+lineage (`parentJobId`, `rootJobId`, `origin`), and provider session locators
+(`providerSessionId`, `providerSessionDir`) without prompts or result bodies.
+External observers can tail or scan `lineage.jsonl` without opening `jobs.db`,
+and `agentbus prune` preserves it.
+
+Agentbus unsets caller harness and Agentbus lineage environment variables at
+daemon startup (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
+`ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_ROOT_CONVERSATION_ID`,
+`ANTIGRAVITY_TRAJECTORY_ID`, `AGENTBUS_JOB_ID`, `AGENTBUS_PARENT_JOB_ID`,
+`AGENTBUS_ORIGIN_HARNESS`, `AGENTBUS_ORIGIN_SESSION_ID`) so a daemon started
+from an agent session does not leak the starter's identity into unrelated
+workers. Each worker then receives its own `AGENTBUS_JOB_ID` (plus
+`AGENTBUS_PARENT_JOB_ID` and `AGENTBUS_ORIGIN_HARNESS`/`AGENTBUS_ORIGIN_SESSION_ID`
+when present) through `EnvOverlay`. Agentbus inherits ordinary environment
+settings and does not create job-private build caches or temporary trees. It
+uses the caller's selected workspace.
 Codex homes are private conversation state. When present in the daemon's
 `CODEX_HOME` or `~/.codex`, `auth.json` is symlinked and `config.toml` is
 copied as a `0600` regular file with top-level `model`, `model_provider`, and
@@ -42,7 +61,7 @@ command previews eligible cleanup, and `--apply` removes:
 - unretained, sessionless, discarded, or orphaned clean Codex session homes
   past their retention age (`codex_session`).
 
-Job records, request bindings, authoritative results, active or
+Job records, request bindings, `lineage.jsonl`, authoritative results, active or
 cleanup-uncertain homes, and retained non-discarded conversation homes are
 preserved. Completed-job diagnostics expire after seven days and failed,
 canceled, or unknown-job diagnostics after 30 days by default. Retained sessions
@@ -99,9 +118,13 @@ versions. A registered backend that cannot run fails when the daemon starts its
 session, with the applicable failure class. A hello response describes
 configured backends; it does not establish that a backend can start a session.
 
-Submitting work is a typed job.submit request. The CLI intentionally has no
-submit subcommand. Use a compatible client to prepare compound identity and
-send that request.
+Submitting work uses `agentbus submit` (or a Go caller using
+`client.JobSubmit`), which prepares compound identity (`workspaceKey`
+defaulting to `agentbus-v1-<sha256>` of canonical `--cwd`, plus an explicit or
+generated `requestId`), validates the prompt, schema, and 4 MiB request frame
+before connecting, sends `job.submit`, and writes one JSON receipt line to
+stdout (`--json` is a no-op). `agentbus task` is a deprecated alias forwarding
+to `agentbus submit` with a stderr deprecation notice on execution.
 
 ## Restart and recovery
 
@@ -197,7 +220,10 @@ schema compliance:
 | 19 | submission rejected because the daemon's waiting queue is full |
 
 Code 16 is observation timeout; 17 and 18 are rejected and unknown steering
-receipts. Codes 8, 9, and 12 are not assigned.
+receipts. Codes 8, 9, and 12 are not assigned. Exit code 10 (`unknown_job`)
+applies to job read and control commands (`status`, `result`, `transcript`,
+`cancel`, `wait`, `steer`, `session discard`); a missing or ineligible
+`--resume` target on `agentbus submit` returns `invalid_task_spec` and exits 1.
 
 `agentbus steer` exits 17 for a rejected receipt and 18 for an unknown-delivery receipt.
 

@@ -813,11 +813,19 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		selectedEffort = defaults.Effort
 	}
 	selection := protocol.InvocationSelection{Model: selectedModel, Effort: selectedEffort}
-	opts := engine.SessionOpts{CWD: record.CWD, Model: selectedModel, Effort: selectedEffort, Timeout: timeout}
+	opts := engine.SessionOpts{
+		CWD:        record.CWD,
+		Model:      selectedModel,
+		Effort:     selectedEffort,
+		Timeout:    timeout,
+		EnvOverlay: workerEnvOverlay(record),
+	}
+	var codexHome string
 	if record.Backend == "codex" {
 		layout := codexLayout(s.stateRoot)
 		if resumeTarget != nil {
-			codexHome, managed, err := s.resumeCodexHome(store, *resumeTarget)
+			var managed *managedCodexHome
+			codexHome, managed, err = s.resumeCodexHome(store, *resumeTarget)
 			if managed != nil {
 				s.rememberManagedCodexHome(record.JobID, managed)
 			}
@@ -825,9 +833,10 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 				s.recordExecutionFailure(store, record, protocol.CleanupClean, protocol.FailureClassInternal, fmt.Errorf("prepare resumed Codex home: %w", err), nil)
 				return
 			}
-			opts.EnvOverlay = map[string]string{"CODEX_HOME": codexHome}
+			opts.EnvOverlay["CODEX_HOME"] = codexHome
 		} else {
-			codexHome, managed, err := s.prepareCodexHome(layout, record.JobID)
+			var managed *managedCodexHome
+			codexHome, managed, err = s.prepareCodexHome(layout, record.JobID)
 			if managed != nil {
 				s.rememberManagedCodexHome(record.JobID, managed)
 			}
@@ -835,7 +844,7 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 				s.recordExecutionFailure(store, record, protocol.CleanupClean, protocol.FailureClassInternal, fmt.Errorf("prepare Codex home: %w", err), nil)
 				return
 			}
-			opts.EnvOverlay = map[string]string{"CODEX_HOME": codexHome}
+			opts.EnvOverlay["CODEX_HOME"] = codexHome
 		}
 	}
 	claimScope, err := s.currentProcessScope()
@@ -844,15 +853,20 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		return
 	}
 	run.claimScope = claimScope
+	run.launchMu.Lock()
 	if run.cancellationRequested() {
+		run.launchMu.Unlock()
 		s.discardManagedCodexHome(record.JobID)
 		return
 	}
 
 	// Persist the execution description in the same transaction as the
-	// starting marker, before a backend process can be spawned.
-	started, err := store.MarkStartingWithSelection(record.JobID, selection)
+	// starting marker, before a backend process can be spawned. Linearizing
+	// the starting commit and its lineage event under launchMu prevents a
+	// concurrent job.cancel from emitting terminal before started.
+	started, err := store.MarkStartingWithSelection(record.JobID, selection, codexHome)
 	if err != nil {
+		run.launchMu.Unlock()
 		s.discardManagedCodexHome(record.JobID)
 		// A failed or ambiguous starting commit must never license a spawn. Try
 		// to make that failure durable so the job remains visible; markTerminal
@@ -862,6 +876,8 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		return
 	}
 	record = started
+	s.appendLineageEvent(lineageEventStarted, record)
+	run.launchMu.Unlock()
 	s.notifyWaiters()
 	if run.cancellationRequested() {
 		return
@@ -1568,8 +1584,9 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 			}
 		}
 	}
-	_, err := store.MarkTerminal(jobID, terminal)
+	persisted, err := store.MarkTerminal(jobID, terminal)
 	if err == nil {
+		s.appendLineageEvent(lineageEventTerminal, persisted)
 		if home != nil {
 			cleanup, diagnostics := finalizeManagedCodexHome(home, cleanupRecord, terminal.Cleanup, terminal.Diagnostics)
 			_ = cleanup
@@ -1604,7 +1621,8 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 			Diagnostics:      appendRecordDiagnostics(terminal.Diagnostics, []string{storageDiagnostic}),
 			FinishedAt:       time.Now().UTC(),
 		}
-		if _, failureErr := store.MarkTerminal(jobID, failed); failureErr == nil {
+		if persisted, failureErr := store.MarkTerminal(jobID, failed); failureErr == nil {
+			s.appendLineageEvent(lineageEventTerminal, persisted)
 			if home != nil {
 				home.close()
 			}
@@ -1618,6 +1636,20 @@ func (s *Server) markTerminal(store *jobstore.Store, jobID string, terminal jobs
 		home.close()
 	}
 	log.Printf("agentbus service: job %s terminal write failed: %v", jobID, err)
+}
+
+func workerEnvOverlay(record jobstore.Record) map[string]string {
+	overlay := map[string]string{
+		"AGENTBUS_JOB_ID": record.JobID,
+	}
+	if record.ParentJobID != "" {
+		overlay["AGENTBUS_PARENT_JOB_ID"] = record.ParentJobID
+	}
+	if record.Origin != nil {
+		overlay["AGENTBUS_ORIGIN_HARNESS"] = record.Origin.Harness
+		overlay["AGENTBUS_ORIGIN_SESSION_ID"] = record.Origin.SessionID
+	}
+	return overlay
 }
 
 func appendRecordDiagnostics(recordDiagnostics, additional []string) []string {
