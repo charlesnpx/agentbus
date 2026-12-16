@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,12 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	agentclient "github.com/charlesnpx/agentbus/client"
 	"github.com/charlesnpx/agentbus/engine"
-	"github.com/charlesnpx/agentbus/internal/daemonlaunch"
+	"github.com/charlesnpx/agentbus/internal/jobstore"
 	"github.com/charlesnpx/agentbus/internal/protocol"
 )
 
@@ -62,64 +59,23 @@ type submitOptions struct {
 }
 
 type submitReceipt struct {
-	RequestID       string                `json:"requestId"`
-	WorkspaceKey    string                `json:"workspaceKey"`
-	JobID           string                `json:"jobId"`
-	State           protocol.PublicState  `json:"state"`
-	Backend         string                `json:"backend"`
-	Intent          engine.Intent         `json:"intent"`
-	Deduplicated    bool                  `json:"deduplicated"`
-	InputMode       protocol.InputMode    `json:"inputMode"`
-	ModelRequested  string                `json:"modelRequested,omitempty"`
-	EffortRequested string                `json:"effortRequested,omitempty"`
-	Timeout         *submitReceiptTimeout `json:"timeout"`
-	Queue           *submitReceiptQueue   `json:"queue,omitempty"`
+	RequestID       string                    `json:"requestId"`
+	WorkspaceKey    string                    `json:"workspaceKey"`
+	JobID           string                    `json:"jobId"`
+	State           protocol.PublicState      `json:"state"`
+	Backend         string                    `json:"backend"`
+	Intent          engine.Intent             `json:"intent"`
+	Deduplicated    bool                      `json:"deduplicated"`
+	InputMode       protocol.InputMode        `json:"inputMode"`
+	ModelRequested  string                    `json:"modelRequested,omitempty"`
+	EffortRequested string                    `json:"effortRequested,omitempty"`
+	Timeout         *submitReceiptTimeout     `json:"timeout"`
+	Queue           *protocol.QueueProjection `json:"queue,omitempty"`
 }
 
 type submitReceiptTimeout struct {
 	EffectiveMS int64  `json:"effectiveMs"`
 	Source      string `json:"source"`
-}
-
-type submitReceiptQueue struct {
-	Position       int `json:"position"`
-	BackendRunning int `json:"backendRunning"`
-	BackendLimit   int `json:"backendLimit"`
-	Running        int `json:"running"`
-	Limit          int `json:"limit"`
-}
-
-type submitTagsFlag map[string]string
-
-func (tags submitTagsFlag) String() string {
-	if len(tags) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(tags))
-	for key := range tags {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
-		parts = append(parts, key+"="+tags[key])
-	}
-	return strings.Join(parts, ",")
-}
-
-func (tags *submitTagsFlag) Set(value string) error {
-	if value == "" {
-		return errors.New("--tag must not be empty")
-	}
-	key, tagValue, found := strings.Cut(value, "=")
-	if !found || key == "" {
-		return errors.New("--tag must be key=value with a non-empty key")
-	}
-	if *tags == nil {
-		*tags = submitTagsFlag{}
-	}
-	(*tags)[key] = tagValue
-	return nil
 }
 
 func printSubmitHelp(out io.Writer) {
@@ -241,7 +197,6 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 		intentRaw  string
 		timeoutRaw string
 		noSteer    bool
-		tags       submitTagsFlag
 	)
 
 	fs.StringVar(&opts.Backend, "backend", "", "backend name")
@@ -257,7 +212,17 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 	fs.StringVar(&opts.RequestID, "request-id", "", "caller-owned request identity")
 	fs.StringVar(&opts.ResumeJobID, "resume", "", "resume a prior job")
 	fs.BoolVar(&opts.RetainSession, "retain-session", false, "request session retention")
-	fs.Var(&tags, "tag", "task tag in key=value form (repeatable)")
+	fs.Func("tag", "task tag in key=value form (repeatable)", func(value string) error {
+		key, tagValue, found := strings.Cut(value, "=")
+		if !found || key == "" {
+			return errors.New("--tag must be key=value with a non-empty key")
+		}
+		if opts.Tags == nil {
+			opts.Tags = make(map[string]string)
+		}
+		opts.Tags[key] = tagValue
+		return nil
+	})
 	_ = fs.Bool("json", false, "no-op; output is already JSON")
 
 	if code, ok := parseFlags(fs, args); !ok {
@@ -267,11 +232,9 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 		return submitOptions{}, submitUsageError(errOut, "submit does not accept positional arguments"), false
 	}
 
-	provided := make(map[string]bool)
 	var emptyFlag string
 	fs.Visit(func(f *flag.Flag) {
-		provided[f.Name] = true
-		if emptyFlag == "" && !isBoolFlag(f) && f.Value.String() == "" {
+		if emptyFlag == "" && f.Name != "tag" && !isBoolFlag(f) && f.Value.String() == "" {
 			emptyFlag = f.Name
 		}
 	})
@@ -295,7 +258,7 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 		return submitOptions{}, submitUsageError(errOut, "--intent must be inspect or edit"), false
 	}
 
-	if provided["timeout"] {
+	if timeoutRaw != "" {
 		parsed, err := parseSubmitTimeout(timeoutRaw)
 		if err != nil {
 			return submitOptions{}, submitUsageError(errOut, "%v", err), false
@@ -317,36 +280,21 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 	}
 	opts.CWD = filepath.Clean(cwd)
 
-	if opts.WorkspaceKey != "" {
-		if err := validateSubmitIdentityPart("--workspace-key", opts.WorkspaceKey); err != nil {
-			return submitOptions{}, submitUsageError(errOut, "%v", err), false
-		}
-	} else {
-		workspaceKey, err := deriveSubmitWorkspaceKey(opts.CWD)
-		if err != nil {
-			return submitOptions{}, commandError(errOut, fmt.Errorf("derive workspace key: %w", err)), false
-		}
-		opts.WorkspaceKey = workspaceKey
+	if opts.WorkspaceKey == "" {
+		opts.WorkspaceKey = deriveSubmitWorkspaceKey(opts.CWD)
 	}
-
-	if opts.RequestID != "" {
-		if err := validateSubmitIdentityPart("--request-id", opts.RequestID); err != nil {
-			return submitOptions{}, submitUsageError(errOut, "%v", err), false
-		}
-	} else {
+	if opts.RequestID == "" {
 		requestID, err := randomSubmitRequestID()
 		if err != nil {
 			return submitOptions{}, commandError(errOut, fmt.Errorf("generate request id: %w", err)), false
 		}
 		opts.RequestID = requestID
 	}
-
-	if len(tags) > 0 {
-		cloned := make(map[string]string, len(tags))
-		for key, value := range tags {
-			cloned[key] = value
-		}
-		opts.Tags = cloned
+	if err := (jobstore.RequestKey{
+		WorkspaceKey: opts.WorkspaceKey,
+		RequestID:    opts.RequestID,
+	}).Validate(); err != nil {
+		return submitOptions{}, submitUsageError(errOut, "%v", err), false
 	}
 
 	return opts, 0, true
@@ -359,48 +307,16 @@ func submitUsageError(errOut io.Writer, format string, args ...any) int {
 }
 
 func submitCommandError(errOut io.Writer, requestID string, err error) int {
-	var startupErr *daemonlaunch.StartupError
-	if errors.As(err, &startupErr) {
-		fmt.Fprintf(errOut, "agentbus: submit: requestId=%s: %v\n", requestID, startupErr)
-		return cliExitDaemonStartupFailure
-	}
+	op := "submit: requestId=" + requestID
 	var rpcErr *protocol.RPCError
-	if errors.As(err, &rpcErr) && rpcErr != nil {
-		if rpcErr.Object.Data.Code == protocol.ErrorQueueFull {
-			fmt.Fprintf(errOut, "agentbus: submit: requestId=%s: code=%s: %s\n", requestID, rpcErr.Object.Data.Code, rpcErr.Object.Message)
-			return cliExitQueueFull
-		}
+	if errors.As(err, &rpcErr) && rpcErr != nil && rpcErr.Object.Data.Code != protocol.ErrorQueueFull {
 		if rpcErr.Object.Data.JobID != "" {
-			if rpcErr.Object.Data.Code != "" {
-				fmt.Fprintf(errOut, "agentbus: submit: requestId=%s relatedJobId=%s: code=%s: %s\n", requestID, rpcErr.Object.Data.JobID, rpcErr.Object.Data.Code, rpcErr.Object.Message)
-			} else {
-				fmt.Fprintf(errOut, "agentbus: submit: requestId=%s relatedJobId=%s: %s\n", requestID, rpcErr.Object.Data.JobID, rpcErr.Object.Message)
-			}
-			return cliExitFailure
+			op += " relatedJobId=" + rpcErr.Object.Data.JobID
 		}
-		if rpcErr.Object.Data.Code != "" {
-			fmt.Fprintf(errOut, "agentbus: submit: requestId=%s: code=%s: %s\n", requestID, rpcErr.Object.Data.Code, rpcErr.Object.Message)
-		} else {
-			fmt.Fprintf(errOut, "agentbus: submit: requestId=%s: %s\n", requestID, rpcErr.Object.Message)
-		}
+		fmt.Fprintf(errOut, "agentbus: %s: %v\n", op, err)
 		return cliExitFailure
 	}
-	if err != nil {
-		fmt.Fprintf(errOut, "agentbus: submit: requestId=%s: %v\n", requestID, err)
-	}
-	return cliExitFailure
-}
-
-func validateSubmitIdentityPart(flagName, value string) error {
-	if value == "" || len(value) > 256 || !utf8.ValidString(value) {
-		return fmt.Errorf("%s must be non-empty valid UTF-8 of at most 256 bytes", flagName)
-	}
-	for _, r := range value {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return fmt.Errorf("%s must not contain whitespace or control characters", flagName)
-		}
-	}
-	return nil
+	return protocolCommandError(errOut, op, err)
 }
 
 func randomSubmitRequestID() (string, error) {
@@ -411,37 +327,14 @@ func randomSubmitRequestID() (string, error) {
 	return submitRequestIDPrefix + hex.EncodeToString(b[:]), nil
 }
 
-func deriveSubmitWorkspaceKey(absCWD string) (string, error) {
-	canonical, err := canonicalSubmitWorkspace(absCWD)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256([]byte(canonical))
-	return submitWorkspaceKeyPrefix + hex.EncodeToString(sum[:]), nil
-}
-
-func canonicalSubmitWorkspace(path string) (string, error) {
-	if path == "" {
-		return "", errors.New("working directory is empty")
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	clean := filepath.Clean(abs)
-	if evaluated, err := filepath.EvalSymlinks(clean); err == nil {
-		return filepath.Clean(evaluated), nil
-	}
-	return evalSymlinksDeepestExisting(clean), nil
-}
-
-func evalSymlinksDeepestExisting(path string) string {
+func deriveSubmitWorkspaceKey(absCWD string) string {
+	canonical := filepath.Clean(absCWD)
 	var missing []string
-	for current := path; ; current = filepath.Dir(current) {
+	for current := canonical; ; current = filepath.Dir(current) {
 		if _, err := os.Lstat(current); err == nil {
 			if evaluated, evalErr := filepath.EvalSymlinks(current); evalErr == nil {
 				parts := append([]string{evaluated}, missing...)
-				return filepath.Clean(filepath.Join(parts...))
+				canonical = filepath.Clean(filepath.Join(parts...))
 			}
 			break
 		}
@@ -451,7 +344,7 @@ func evalSymlinksDeepestExisting(path string) string {
 		}
 		missing = append([]string{filepath.Base(current)}, missing...)
 	}
-	return path
+	return submitWorkspaceKeyPrefix + engine.WorkspaceKey(canonical)
 }
 
 var submitTimeoutComponent = regexp.MustCompile(`([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)`)
@@ -464,27 +357,13 @@ func parseSubmitTimeout(raw string) (time.Duration, error) {
 	if strings.HasPrefix(value, "-") {
 		return 0, errors.New("--timeout must be non-negative")
 	}
-	numeric := value != ""
-	hasDigit := false
-	for index, character := range value {
-		if index == 0 && (character == '+' || character == '-') {
-			continue
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		message := fmt.Sprintf("--timeout %s is missing a duration unit; use %ds", value, seconds)
+		if seconds > 0 && seconds%60 == 0 {
+			message += fmt.Sprintf(" or %dm", seconds/60)
 		}
-		if character < '0' || character > '9' {
-			numeric = false
-			break
-		}
-		hasDigit = true
-	}
-	if numeric && hasDigit {
-		seconds, err := strconv.ParseInt(value, 10, 64)
-		if err == nil && seconds >= 0 {
-			message := fmt.Sprintf("--timeout %s is missing a duration unit; use %ds", value, seconds)
-			if seconds > 0 && seconds%60 == 0 {
-				message += fmt.Sprintf(" or %dm", seconds/60)
-			}
-			return 0, errors.New(message)
-		}
+		return 0, errors.New(message)
+	} else if errors.Is(err, strconv.ErrRange) {
 		return 0, fmt.Errorf("--timeout %s is missing a duration unit; use an explicit duration such as 40m or 2400s", value)
 	}
 	if _, err := time.ParseDuration(value); err != nil {
@@ -633,17 +512,6 @@ func buildSubmitReceipt(opts submitOptions, submitted agentclient.JobSubmitResul
 			Source:      submitted.Timeout.Source,
 		}
 	}
-	var queue *submitReceiptQueue
-	if submitted.Queue != nil {
-		q := submitted.Queue
-		queue = &submitReceiptQueue{
-			Position:       q.Position,
-			BackendRunning: q.BackendRunning,
-			BackendLimit:   q.BackendLimit,
-			Running:        q.Running,
-			Limit:          q.Limit,
-		}
-	}
 	return submitReceipt{
 		RequestID:       opts.RequestID,
 		WorkspaceKey:    opts.WorkspaceKey,
@@ -656,7 +524,7 @@ func buildSubmitReceipt(opts submitOptions, submitted agentclient.JobSubmitResul
 		ModelRequested:  opts.Model,
 		EffortRequested: opts.Effort,
 		Timeout:         timeout,
-		Queue:           queue,
+		Queue:           submitted.Queue,
 	}
 }
 

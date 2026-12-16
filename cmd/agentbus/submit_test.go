@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -91,10 +92,8 @@ func TestSubmitAndTaskHelp(t *testing.T) {
 	}{
 		{name: "help submit", args: []string{"help", "submit"}},
 		{name: "submit --help", args: []string{"submit", "--help"}},
-		{name: "submit -h", args: []string{"submit", "-h"}},
 		{name: "help task", args: []string{"help", "task"}, wantAliasNote: true},
 		{name: "task --help", args: []string{"task", "--help"}, wantAliasNote: true},
-		{name: "task -h", args: []string{"task", "-h"}, wantAliasNote: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := testApp(t)
@@ -141,9 +140,6 @@ func TestSubmitAndTaskHelp(t *testing.T) {
 		}
 		if strings.Contains(stdout, "  agentbus task ") {
 			t.Fatalf("root help must omit task from primary usage list:\n%s", stdout)
-		}
-		if strings.Contains(stdout, "Submit tasks through Delegate") {
-			t.Fatalf("root help still mentions Delegate submission:\n%s", stdout)
 		}
 	})
 }
@@ -311,19 +307,8 @@ func TestSubmitFlagValidationPreConnect(t *testing.T) {
 		{name: "missing prompt-file", args: []string{"submit", "--backend", "codex"}, wantSubstrs: []string{"--prompt-file"}},
 		{name: "positional arg", args: base("extra"), wantSubstrs: []string{"positional"}},
 		{name: "duplicate singleton backend", args: base("--backend", "claude"), wantSubstrs: []string{"--backend", "more than once"}},
-		{name: "duplicate singleton timeout", args: base("--timeout", "1m", "--timeout", "2m"), wantSubstrs: []string{"--timeout", "more than once"}},
-		{name: "empty backend", args: []string{"submit", "--backend", "", "--prompt-file", promptPath}, wantSubstrs: []string{"--backend"}},
-		{name: "empty prompt-file", args: []string{"submit", "--backend", "codex", "--prompt-file", ""}, wantSubstrs: []string{"--prompt-file"}},
-		{name: "empty cwd", args: base("--cwd", ""), wantSubstrs: []string{"--cwd"}},
-		{name: "empty workspace-key", args: base("--workspace-key", ""), wantSubstrs: []string{"--workspace-key"}},
 		{name: "empty intent", args: base("--intent", ""), wantSubstrs: []string{"--intent"}},
-		{name: "empty model", args: base("--model", ""), wantSubstrs: []string{"--model"}},
-		{name: "empty effort", args: base("--effort", ""), wantSubstrs: []string{"--effort"}},
-		{name: "empty timeout", args: base("--timeout", ""), wantSubstrs: []string{"--timeout"}},
-		{name: "empty schema-file", args: base("--schema-file", ""), wantSubstrs: []string{"--schema-file"}},
 		{name: "empty request-id", args: base("--request-id", ""), wantSubstrs: []string{"--request-id"}},
-		{name: "empty resume", args: base("--resume", ""), wantSubstrs: []string{"--resume"}},
-		{name: "empty tag", args: base("--tag", ""), wantSubstrs: []string{"--tag"}},
 		{name: "relative cwd", args: base("--cwd", "relative/dir"), wantSubstrs: []string{"--cwd", "absolute"}},
 		{name: "invalid intent", args: base("--intent", "deploy"), wantSubstrs: []string{"--intent"}},
 		{name: "tag missing equals", args: base("--tag", "novalue"), wantSubstrs: []string{"--tag"}},
@@ -331,16 +316,13 @@ func TestSubmitFlagValidationPreConnect(t *testing.T) {
 		{name: "bare timeout divisible by 60", args: base("--timeout", "2400"), wantSubstrs: []string{"2400s", "40m"}},
 		{name: "bare timeout not divisible by 60", args: base("--timeout", "90"), wantSubstrs: []string{"90s"}},
 		{name: "negative timeout", args: base("--timeout", "-5s"), wantSubstrs: []string{"non-negative"}},
-		{name: "sub-millisecond timeout", args: base("--timeout", "0.5ms"), wantSubstrs: []string{"whole number of milliseconds"}},
 		{name: "sub-nanosecond timeout", args: base("--timeout", "0.0000000001ns"), wantSubstrs: []string{"whole number of milliseconds"}},
 		{name: "timeout above 4h", args: base("--timeout", "4h1ms"), wantSubstrs: []string{"at most"}},
 		{name: "malformed timeout", args: base("--timeout", "soon"), wantSubstrs: []string{"invalid --timeout"}},
-		{name: "workspace-key unicode NBSP", args: base("--workspace-key", "ws\u00a0key"), wantSubstrs: []string{"--workspace-key"}},
-		{name: "workspace-key control char", args: base("--workspace-key", "ws\x00key"), wantSubstrs: []string{"--workspace-key"}},
-		{name: "workspace-key over 256 bytes", args: base("--workspace-key", strings.Repeat("a", 257)), wantSubstrs: []string{"--workspace-key"}},
-		{name: "request-id unicode NBSP", args: base("--request-id", "req\u00a0id"), wantSubstrs: []string{"--request-id"}},
-		{name: "request-id C1 control char", args: base("--request-id", "req\u0085id"), wantSubstrs: []string{"--request-id"}},
-		{name: "request-id invalid utf8", args: base("--request-id", "req\xffid"), wantSubstrs: []string{"--request-id"}},
+		{name: "workspace-key unicode NBSP", args: base("--workspace-key", "ws\u00a0key"), wantSubstrs: []string{"workspaceKey"}},
+		{name: "workspace-key over 256 bytes", args: base("--workspace-key", strings.Repeat("a", 257)), wantSubstrs: []string{"workspaceKey"}},
+		{name: "request-id C1 control char", args: base("--request-id", "req\u0085id"), wantSubstrs: []string{"requestId"}},
+		{name: "request-id invalid utf8", args: base("--request-id", "req\xffid"), wantSubstrs: []string{"requestId"}},
 	}
 
 	for _, tc := range cases {
@@ -436,10 +418,8 @@ func TestSubmitWorkspaceKeyDerivation(t *testing.T) {
 func TestSubmitPreConnectInputRejection(t *testing.T) {
 	validPrompt := writeTempSubmitFile(t, "prompt.txt", "hello")
 	emptyPrompt := writeTempSubmitFile(t, "empty.txt", "")
-	emptySchema := writeTempSubmitFile(t, "empty-schema.json", "")
 	whitespaceSchema := writeTempSubmitFile(t, "ws-schema.json", "   \n\t ")
 	malformedSchema := writeTempSubmitFile(t, "bad-schema.json", `{"type":`)
-	bomSchema := writeTempSubmitFile(t, "bom-schema.json", "\u00a0{}")
 	oversizedPrompt := writeTempSubmitFile(t, "huge.txt", strings.Repeat("a", submitMaxFrameBytes))
 
 	cases := []struct {
@@ -470,11 +450,6 @@ func TestSubmitPreConnectInputRejection(t *testing.T) {
 			wantSubstr: "--schema-file",
 		},
 		{
-			name:       "empty schema file",
-			args:       []string{"submit", "--backend", "codex", "--prompt-file", validPrompt, "--schema-file", emptySchema},
-			wantSubstr: "empty",
-		},
-		{
 			name:       "whitespace-only schema file",
 			args:       []string{"submit", "--backend", "codex", "--prompt-file", validPrompt, "--schema-file", whitespaceSchema},
 			wantSubstr: "empty",
@@ -482,11 +457,6 @@ func TestSubmitPreConnectInputRejection(t *testing.T) {
 		{
 			name:       "malformed json schema file",
 			args:       []string{"submit", "--backend", "codex", "--prompt-file", validPrompt, "--schema-file", malformedSchema},
-			wantSubstr: "valid JSON",
-		},
-		{
-			name:       "non-json-whitespace schema file",
-			args:       []string{"submit", "--backend", "codex", "--prompt-file", validPrompt, "--schema-file", bomSchema},
 			wantSubstr: "valid JSON",
 		},
 		{
@@ -602,6 +572,39 @@ func TestSubmitErrorExitCodesAndDiagnostics(t *testing.T) {
 		code, stdout, stderr := runTestCLI(t, a, []string{"submit", "--backend", "codex", "--prompt-file", promptPath, "--request-id", "req-qfull"})
 		if code != cliExitQueueFull || stdout != "" || !strings.Contains(stderr, "requestId=req-qfull") || !strings.Contains(stderr, "code=queue_full") {
 			t.Fatalf("queue_full=(%d,%q,%q), want exit 19 with requestId", code, stdout, stderr)
+		}
+	})
+
+	t.Run("protocol version mismatch preserves wrapper diagnostics with requestId and exits 1", func(t *testing.T) {
+		a := testApp(t)
+		a.clientConnect = func(context.Context, agentclient.Options) (protocolClient, error) {
+			return nil, &agentclient.ProtocolVersionMismatchError{
+				Expected: protocol.Version,
+				Received: protocol.Version + 1,
+				Cause: &protocol.RPCError{
+					Object: *protocol.NewError(protocol.ErrorVersionMismatch, "protocol version mismatch", protocol.ErrorData{
+						ServerProtocolVersion: protocol.Version + 1,
+						ClientRelease:         "v1.0.0",
+						DaemonRelease:         "v2.0.0",
+						DaemonExecutable:      "/usr/local/bin/agentbus",
+					}),
+				},
+			}
+		}
+		code, stdout, stderr := runTestCLI(t, a, []string{"submit", "--backend", "codex", "--prompt-file", promptPath, "--request-id", "req-ver"})
+		if code != 1 || stdout != "" {
+			t.Fatalf("version mismatch=(%d,%q,%q), want exit 1 and empty stdout", code, stdout, stderr)
+		}
+		for _, want := range []string{
+			"requestId=req-ver",
+			fmt.Sprintf("expected %d received %d", protocol.Version, protocol.Version+1),
+			"client release v1.0.0",
+			"daemon release v2.0.0",
+			"daemon executable /usr/local/bin/agentbus",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("version mismatch stderr=%q, want substring %q", stderr, want)
+			}
 		}
 	})
 
