@@ -73,7 +73,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --target)
-      [[ $# -ge 2 ]] || die "--target requires tools or all"
+      [[ $# -ge 2 ]] || die "--target requires claude, codex, agy, tools, or all"
       TARGET=$2
       shift 2
       ;;
@@ -86,7 +86,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      printf 'Usage: %s [--plan|--install|--uninstall] --target tools|all [--json] [--install-root <abs>]\n' "$0" >&2
+      printf 'Usage: %s [--plan|--install|--uninstall] --target claude|codex|agy|tools|all [--json] [--install-root <abs>]\n' "$0" >&2
       exit 0
       ;;
     *)
@@ -100,9 +100,8 @@ if [[ -z "$OPERATION" ]]; then
 fi
 
 case "$TARGET" in
-  tools|all) ;;
-  claude|codex|agy) die "--target $TARGET has no skills in v1; use --target tools" ;;
-  *) die "--target must be tools or all" ;;
+  claude|codex|agy|tools|all) ;;
+  *) die "--target must be claude, codex, agy, tools, or all" ;;
 esac
 
 if [[ -n "$INSTALL_ROOT_ARG" && "$INSTALL_ROOT_ARG" != /* ]]; then
@@ -150,10 +149,46 @@ resolve_root() {
 
 ROOT=$(resolve_root)
 TOOL_PATH="$ROOT/.local/bin/agentbus"
+SKILL_SRC="$REPO_ROOT/skills/agentbus/SKILL.md"
 
 tools_requested() {
   [[ "$TARGET" == "tools" || "$TARGET" == "all" ]]
 }
+
+claude_requested() {
+  [[ "$TARGET" == "claude" || "$TARGET" == "all" ]]
+}
+
+codex_requested() {
+  [[ "$TARGET" == "codex" || "$TARGET" == "all" ]]
+}
+
+agy_requested() {
+  [[ "$TARGET" == "agy" || "$TARGET" == "all" ]]
+}
+
+codex_skills_root() {
+  if [[ -n "$INSTALL_ROOT_ARG" ]]; then
+    printf '%s\n' "$ROOT/.codex/skills"
+    return
+  fi
+
+  local codex_home=${CODEX_HOME:-}
+  if [[ -n "$codex_home" ]]; then
+    [[ "$codex_home" == /* ]] || die "CODEX_HOME must be absolute"
+    codex_home=$(trim_trailing_slash "$codex_home")
+    printf '%s\n' "$codex_home/skills"
+    return
+  fi
+  printf '%s\n' "$ROOT/.codex/skills"
+}
+
+CLAUDE_SKILL_PATH="$ROOT/.claude/skills/agentbus/SKILL.md"
+AGY_SKILL_PATH="$ROOT/.gemini/config/skills/agentbus/SKILL.md"
+CODEX_SKILL_PATH=""
+if codex_requested; then
+  CODEX_SKILL_PATH="$(codex_skills_root)/agentbus/SKILL.md"
+fi
 
 sha256_file() {
   local path=$1
@@ -323,7 +358,23 @@ report_live_daemon_upgrade() {
   fi
 }
 
+install_skill() {
+  local dest=$1
+  [[ -f "$SKILL_SRC" ]] || die "skill source not found: $SKILL_SRC"
+  mkdir -p -- "$(dirname -- "$dest")"
+  cp -- "$SKILL_SRC" "$dest"
+  chmod 0644 "$dest"
+}
+
+uninstall_skill() {
+  local path=$1
+  rm -rf -- "$(dirname -- "$path")"
+}
+
 TOOL_SHA=""
+CLAUDE_SHA=""
+CODEX_SHA=""
+AGY_SHA=""
 
 case "$OPERATION" in
   plan)
@@ -335,10 +386,34 @@ case "$OPERATION" in
       [[ -n "$TOOL_SHA" ]] || die "failed to compute sha256 for $TOOL_PATH"
       report_live_daemon_upgrade
     fi
+    if claude_requested; then
+      install_skill "$CLAUDE_SKILL_PATH"
+      CLAUDE_SHA=$(sha256_file "$CLAUDE_SKILL_PATH")
+      [[ -n "$CLAUDE_SHA" ]] || die "failed to compute sha256 for $CLAUDE_SKILL_PATH"
+    fi
+    if codex_requested; then
+      install_skill "$CODEX_SKILL_PATH"
+      CODEX_SHA=$(sha256_file "$CODEX_SKILL_PATH")
+      [[ -n "$CODEX_SHA" ]] || die "failed to compute sha256 for $CODEX_SKILL_PATH"
+    fi
+    if agy_requested; then
+      install_skill "$AGY_SKILL_PATH"
+      AGY_SHA=$(sha256_file "$AGY_SKILL_PATH")
+      [[ -n "$AGY_SHA" ]] || die "failed to compute sha256 for $AGY_SKILL_PATH"
+    fi
     ;;
   uninstall)
     if tools_requested; then
       rm -f -- "$TOOL_PATH"
+    fi
+    if claude_requested; then
+      uninstall_skill "$CLAUDE_SKILL_PATH"
+    fi
+    if codex_requested; then
+      uninstall_skill "$CODEX_SKILL_PATH"
+    fi
+    if agy_requested; then
+      uninstall_skill "$AGY_SKILL_PATH"
     fi
     ;;
   *)
@@ -351,10 +426,12 @@ print_warnings() {
   printf '[%s]' "$WARNINGS_JSON"
 }
 
-print_tool_file() {
-  printf '{"path":"%s"' "$(json_escape "$TOOL_PATH")"
-  if [[ -n "$TOOL_SHA" ]]; then
-    printf ',"sha256":"%s"' "$(json_escape "$TOOL_SHA")"
+print_file() {
+  local path=$1
+  local sha=${2:-}
+  printf '{"path":"%s"' "$(json_escape "$path")"
+  if [[ -n "$sha" ]]; then
+    printf ',"sha256":"%s"' "$(json_escape "$sha")"
   fi
   printf '}'
 }
@@ -362,9 +439,13 @@ print_tool_file() {
 print_target() {
   local name=$1
   printf '"%s":{"files":[' "$(json_escape "$name")"
-  if [[ "$name" == "tools" ]]; then
-    print_tool_file
-  fi
+  case "$name" in
+    tools) print_file "$TOOL_PATH" "$TOOL_SHA" ;;
+    claude) print_file "$CLAUDE_SKILL_PATH" "$CLAUDE_SHA" ;;
+    codex) print_file "$CODEX_SKILL_PATH" "$CODEX_SHA" ;;
+    agy) print_file "$AGY_SKILL_PATH" "$AGY_SHA" ;;
+    *) die "unsupported target $name" ;;
+  esac
   printf ']}'
 }
 
@@ -373,7 +454,7 @@ print_targets() {
   local first=1
   local name
   case "$TARGET" in
-    all) names=(tools) ;;
+    all) names=(tools claude codex agy) ;;
     *) names=("$TARGET") ;;
   esac
   printf '{'

@@ -3,7 +3,6 @@ set -euo pipefail
 
 # Copy this script to another repository and change only this list.
 CONSUMERS=(
-  "charlesnpx/delegate@main"
   "charlesnpx/convo-relay@main"
 )
 
