@@ -32,27 +32,13 @@ if [[ "$TAG" != "$EXPECTED_TAG" ]]; then
   exit 1
 fi
 
-sha256_file() {
-  local path=$1
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -- "$path" | awk '{print $1}'
-    return
-  fi
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 -- "$path" | awk '{print $1}'
-    return
-  fi
-  printf 'release-check: sha256sum or shasum is required to verify staged files\n' >&2
-  return 2
-}
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'release-check: python3 is required to validate JSON output\n' >&2
+  exit 2
+fi
 
 decode_installer_json() {
-  local expected_operation=$1
-  local raw
-  raw=$(cat)
-
-  if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$raw" | EXPECTED_OPERATION=$expected_operation python3 -c '
+  EXPECTED_OPERATION=$1 python3 -c '
 import hashlib
 import json
 import os
@@ -118,56 +104,10 @@ if not isinstance(version, str) or not version:
     fail("version is missing")
 print(version)
 '
-    return
-  fi
-
-  if command -v jq >/dev/null 2>&1; then
-    local version target index path expected actual
-    if ! version=$(printf '%s' "$raw" | jq -er -s --arg operation "$expected_operation" '
-      def fail($message): error("release-check: installer stdout failed JSON validation: " + $message);
-      if length != 1 then fail("not a single JSON document") else .[0] end
-      | if type != "object" then fail("top-level value is not an object") else . end
-      | if .schema != 1 then fail("schema mismatch") else . end
-      | if .name != "agentbus" then fail("name mismatch") else . end
-      | if .kind != "delegated" then fail("kind mismatch") else . end
-      | if .operation != $operation then fail("operation mismatch") else . end
-      | if (.targets | type) != "object" then fail("targets is not an object") else . end
-      | reduce ["tools", "claude", "codex", "agy"][] as $target (.;
-          if (.targets[$target] | type) != "object" then fail("targets." + $target + " is not an object")
-          elif (.targets[$target].files | type) != "array" or (.targets[$target].files | length) < 1 then fail("targets." + $target + ".files[0] is missing")
-          elif any(.targets[$target].files[]; (type != "object") or (.path | type) != "string" or .path == "") then fail("targets." + $target + ".files has a missing path")
-          elif any(.targets[$target].files[]; (type != "object") or (.sha256 | type) != "string" or .sha256 == "") then fail("targets." + $target + ".files has a missing sha256")
-          else . end)
-      | if (.version | type) != "string" or .version == "" then fail("version is missing") else .version end
-    '); then
-      return 1
-    fi
-    while IFS=$'\t' read -r target index path expected; do
-      if [[ ! -f "$path" ]]; then
-        printf 'release-check: staged file missing for targets.%s.files[%s]: %s\n' "$target" "$index" "$path" >&2
-        return 1
-      fi
-      actual=$(sha256_file "$path") || return
-      if [[ "$actual" != "$expected" ]]; then
-        printf 'release-check: staged hash mismatch for targets.%s.files[%s] %s: got %s, want %s\n' \
-          "$target" "$index" "$path" "$actual" "$expected" >&2
-        return 1
-      fi
-    done < <(printf '%s' "$raw" | jq -r '["tools", "claude", "codex", "agy"][] as $target | .targets[$target].files | to_entries[] | [$target, (.key | tostring), .value.path, .value.sha256] | @tsv')
-    printf '%s\n' "$version"
-    return
-  fi
-
-  printf 'release-check: python3 or jq is required to validate installer JSON output\n' >&2
-  return 2
 }
 
 decode_cli_version() {
-  local raw
-  raw=$(cat)
-
-  if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$raw" | python3 -c '
+  python3 -c '
 import json
 import sys
 
@@ -187,25 +127,6 @@ if not isinstance(version, str) or not version:
     fail("version is missing")
 print(version)
 '
-    return
-  fi
-
-  if command -v jq >/dev/null 2>&1; then
-    local version
-    if ! version=$(printf '%s' "$raw" | jq -er -s '
-      def fail($message): error("release-check: CLI stdout failed JSON validation: " + $message);
-      if length != 1 then fail("not a single JSON document") else .[0] end
-      | if type != "object" then fail("top-level value is not an object") else . end
-      | if (.version | type) != "string" or .version == "" then fail("version is missing") else .version end
-    '); then
-      return 1
-    fi
-    printf '%s\n' "$version"
-    return
-  fi
-
-  printf 'release-check: python3 or jq is required to validate CLI JSON output\n' >&2
-  return 2
 }
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/agentbus-release-check.XXXXXX")

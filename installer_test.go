@@ -247,6 +247,7 @@ func TestInstallerRejectsMalformedFlags(t *testing.T) {
 	tests := []struct {
 		name           string
 		args           []string
+		env            map[string]string
 		stderrContains string
 	}{
 		{
@@ -264,11 +265,21 @@ func TestInstallerRejectsMalformedFlags(t *testing.T) {
 			args:           []string{"--install", "--target", "tools", "--json", "--install-root", "relative"},
 			stderrContains: "agentbus installer:",
 		},
+		{
+			name: "relative codex home",
+			args: []string{"--plan", "--target", "codex", "--json"},
+			env: map[string]string{
+				"HOME":       t.TempDir(),
+				"CODEX_HOME": "relative/codex",
+				"PATH":       "/usr/bin:/bin",
+			},
+			stderrContains: "CODEX_HOME must be absolute",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			cmd := installerCommand(t, root, test.args...)
-			cmd.Env = commandEnv(t, nil)
+			cmd.Env = commandEnv(t, test.env)
 			stdout, stderr, err := runCommand(cmd)
 			if err == nil {
 				t.Fatalf("command succeeded unexpectedly: stdout=%s stderr=%s", stdout, stderr)
@@ -318,24 +329,6 @@ func TestReleaseCheckValidatesInstallerJSONAndExactTag(t *testing.T) {
 	}
 	if !strings.Contains(mismatchErr, "not requested tag") {
 		t.Fatalf("tag mismatch stderr = %q", mismatchErr)
-	}
-
-	if _, err := exec.LookPath("jq"); err == nil {
-		t.Run("jq fallback without python3", func(t *testing.T) {
-			jqPath := pathWithoutPython3(t, gitBin)
-			jqCmd := releaseCheckCommand(t, root, tag)
-			jqCmd.Env = releaseCheckEnvWithPath(t, jqPath, tag)
-			jqOut, jqErr, err := runCommand(jqCmd)
-			if err != nil {
-				t.Fatalf("release-check jq fallback failed: %v stderr=%s stdout=%s", err, jqErr, jqOut)
-			}
-			if strings.TrimSpace(jqOut) != want {
-				t.Fatalf("release-check jq fallback stdout = %q, want %q", strings.TrimSpace(jqOut), want)
-			}
-			if strings.TrimSpace(jqErr) != "" {
-				t.Fatalf("release-check jq fallback wrote stderr: %q", jqErr)
-			}
-		})
 	}
 }
 
@@ -422,12 +415,7 @@ func offlineInstallerEnv(t *testing.T, overrides map[string]string) []string {
 
 func releaseCheckEnv(t *testing.T, gitBin string, headTag string) []string {
 	t.Helper()
-	return releaseCheckEnvWithPath(t, gitBin+string(os.PathListSeparator)+os.Getenv("PATH"), headTag)
-}
-
-func releaseCheckEnvWithPath(t *testing.T, pathEnv string, headTag string) []string {
-	t.Helper()
-	env := map[string]string{
+	return commandEnv(t, map[string]string{
 		"FAKE_GIT_TAG":          headTag,
 		"GOCACHE":               privateTmpDir(t, "agentbus-gocache-*"),
 		"GOMODCACHE":            offlineSeededModCache(t),
@@ -435,37 +423,8 @@ func releaseCheckEnvWithPath(t *testing.T, pathEnv string, headTag string) []str
 		"GOPROXY":               "off",
 		"GOSUMDB":               "off",
 		"AGENTBUS_INSTALL_FROM": "source",
-		"PATH":                  pathEnv,
-	}
-	return commandEnv(t, env)
-}
-
-func pathWithoutPython3(t *testing.T, gitBin string) string {
-	t.Helper()
-	binDir := t.TempDir()
-	required := []string{"awk", "bash", "cat", "chmod", "cp", "dirname", "go", "jq", "mkdir", "mktemp", "rm", "sed", "tr"}
-	for _, tool := range required {
-		src, err := exec.LookPath(tool)
-		if err != nil {
-			t.Fatalf("look up %s: %v", tool, err)
-		}
-		if err := os.Symlink(src, filepath.Join(binDir, tool)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	hasHashTool := false
-	for _, tool := range []string{"sha256sum", "shasum"} {
-		if src, err := exec.LookPath(tool); err == nil {
-			if err := os.Symlink(src, filepath.Join(binDir, tool)); err != nil {
-				t.Fatal(err)
-			}
-			hasHashTool = true
-		}
-	}
-	if !hasHashTool {
-		t.Fatal("neither sha256sum nor shasum found on PATH")
-	}
-	return gitBin + string(os.PathListSeparator) + binDir
+		"PATH":                  gitBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+	})
 }
 
 func offlineSeededModCache(t *testing.T) string {
@@ -710,157 +669,7 @@ func TestInstallerFallsBackToSourceWhenReleaseMissing(t *testing.T) {
 	}
 }
 
-func TestInstallerPlanInstallAndUninstallSkillTargets(t *testing.T) {
-	root := repoRoot(t)
-	version := readVersion(t, root)
-	wantSkillBytes, err := os.ReadFile(filepath.Join(root, "skills", "agentbus", "SKILL.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct {
-		target  string
-		relPath string
-	}{
-		{target: "claude", relPath: filepath.Join(".claude", "skills", "agentbus", "SKILL.md")},
-		{target: "codex", relPath: filepath.Join(".codex", "skills", "agentbus", "SKILL.md")},
-		{target: "agy", relPath: filepath.Join(".gemini", "config", "skills", "agentbus", "SKILL.md")},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.target, func(t *testing.T) {
-			stage := t.TempDir()
-			canonicalStage, err := filepath.EvalSymlinks(stage)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantPath := filepath.Join(canonicalStage, tc.relPath)
-			ignoredCodexHome := t.TempDir()
-			env := commandEnv(t, map[string]string{
-				"PATH":       "/usr/bin:/bin",
-				"CODEX_HOME": ignoredCodexHome,
-			})
-
-			planCmd := installerCommand(t, root, "--plan", "--target", tc.target, "--json", "--install-root", stage)
-			planCmd.Env = env
-			planOut, planErr, err := runCommand(planCmd)
-			if err != nil {
-				t.Fatalf("plan failed: %v stderr=%s stdout=%s", err, planErr, planOut)
-			}
-			planResult := decodeInstallerResult(t, planOut)
-			if planResult.Operation != "plan" || planResult.Version != version || len(planResult.Targets) != 1 {
-				t.Fatalf("plan result = %+v", planResult)
-			}
-			planFiles := planResult.Targets[tc.target].Files
-			if len(planFiles) != 1 || planFiles[0].Path != wantPath || planFiles[0].SHA256 != "" {
-				t.Fatalf("plan files = %+v, want path=%q empty sha256", planFiles, wantPath)
-			}
-			if _, err := os.Stat(wantPath); !os.IsNotExist(err) {
-				t.Fatalf("plan wrote %s: stat err=%v", wantPath, err)
-			}
-
-			installCmd := installerCommand(t, root, "--install", "--target", tc.target, "--json", "--install-root", stage)
-			installCmd.Env = env
-			installOut, installErr, err := runCommand(installCmd)
-			if err != nil {
-				t.Fatalf("install failed: %v stderr=%s stdout=%s", err, installErr, installOut)
-			}
-			installResult := decodeInstallerResult(t, installOut)
-			if installResult.Operation != "install" || installResult.Version != version || len(installResult.Targets) != 1 {
-				t.Fatalf("install result = %+v", installResult)
-			}
-			installFiles := installResult.Targets[tc.target].Files
-			if len(installFiles) != 1 || installFiles[0].Path != wantPath || installFiles[0].SHA256 == "" {
-				t.Fatalf("install files = %+v, want path=%q non-empty sha256", installFiles, wantPath)
-			}
-			assertInstalledSkillFile(t, wantPath, wantSkillBytes, installFiles[0].SHA256)
-
-			uninstallCmd := installerCommand(t, root, "--uninstall", "--target", tc.target, "--json", "--install-root", stage)
-			uninstallCmd.Env = env
-			uninstallOut, uninstallErr, err := runCommand(uninstallCmd)
-			if err != nil {
-				t.Fatalf("uninstall failed: %v stderr=%s stdout=%s", err, uninstallErr, uninstallOut)
-			}
-			uninstallResult := decodeInstallerResult(t, uninstallOut)
-			if uninstallResult.Operation != "uninstall" || len(uninstallResult.Targets) != 1 {
-				t.Fatalf("uninstall result = %+v", uninstallResult)
-			}
-			if _, err := os.Stat(filepath.Dir(wantPath)); !os.IsNotExist(err) {
-				t.Fatalf("skill dir still exists after uninstall: stat err=%v", err)
-			}
-		})
-	}
-}
-
-func TestInstallerCodexTargetRespectsCodexHome(t *testing.T) {
-	root := repoRoot(t)
-	wantSkillBytes, err := os.ReadFile(filepath.Join(root, "skills", "agentbus", "SKILL.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	home := t.TempDir()
-	codexHome := filepath.Join(t.TempDir(), "custom-codex")
-	wantPath := filepath.Join(codexHome, "skills", "agentbus", "SKILL.md")
-	env := commandEnv(t, map[string]string{
-		"HOME":       home,
-		"CODEX_HOME": codexHome + "/",
-		"PATH":       "/usr/bin:/bin",
-	})
-
-	planCmd := installerCommand(t, root, "--plan", "--target", "codex", "--json")
-	planCmd.Env = env
-	planOut, planErr, err := runCommand(planCmd)
-	if err != nil {
-		t.Fatalf("plan failed: %v stderr=%s stdout=%s", err, planErr, planOut)
-	}
-	planFiles := decodeInstallerResult(t, planOut).Targets["codex"].Files
-	if len(planFiles) != 1 || planFiles[0].Path != wantPath || planFiles[0].SHA256 != "" {
-		t.Fatalf("plan files = %+v, want path=%q empty sha256", planFiles, wantPath)
-	}
-
-	installCmd := installerCommand(t, root, "--install", "--target", "codex", "--json")
-	installCmd.Env = env
-	installOut, installErr, err := runCommand(installCmd)
-	if err != nil {
-		t.Fatalf("install failed: %v stderr=%s stdout=%s", err, installErr, installOut)
-	}
-	installFiles := decodeInstallerResult(t, installOut).Targets["codex"].Files
-	if len(installFiles) != 1 || installFiles[0].Path != wantPath {
-		t.Fatalf("install files = %+v, want path=%q", installFiles, wantPath)
-	}
-	assertInstalledSkillFile(t, wantPath, wantSkillBytes, installFiles[0].SHA256)
-	if _, err := os.Stat(filepath.Join(home, ".codex")); !os.IsNotExist(err) {
-		t.Fatalf("install touched default HOME/.codex when CODEX_HOME was set: stat err=%v", err)
-	}
-
-	uninstallCmd := installerCommand(t, root, "--uninstall", "--target", "codex", "--json")
-	uninstallCmd.Env = env
-	if stdout, stderr, err := runCommand(uninstallCmd); err != nil {
-		t.Fatalf("uninstall failed: %v stderr=%s stdout=%s", err, stderr, stdout)
-	}
-	if _, err := os.Stat(filepath.Dir(wantPath)); !os.IsNotExist(err) {
-		t.Fatalf("skill dir still exists after uninstall: stat err=%v", err)
-	}
-
-	badCmd := installerCommand(t, root, "--plan", "--target", "codex", "--json")
-	badCmd.Env = commandEnv(t, map[string]string{
-		"HOME":       home,
-		"CODEX_HOME": "relative/codex",
-		"PATH":       "/usr/bin:/bin",
-	})
-	badOut, badErr, err := runCommand(badCmd)
-	if err == nil {
-		t.Fatalf("relative CODEX_HOME succeeded unexpectedly: stdout=%s stderr=%s", badOut, badErr)
-	}
-	if strings.TrimSpace(badOut) != "" {
-		t.Fatalf("relative CODEX_HOME wrote stdout: %q", badOut)
-	}
-	if !strings.Contains(badErr, "CODEX_HOME must be absolute") {
-		t.Fatalf("relative CODEX_HOME stderr = %q", badErr)
-	}
-}
-
-func TestInstallerPlanInstallAndUninstallStagedAll(t *testing.T) {
+func TestInstallerPlanInstallAndUninstallTargets(t *testing.T) {
 	root := repoRoot(t)
 	version := readVersion(t, root)
 	wantSkillBytes, err := os.ReadFile(filepath.Join(root, "skills", "agentbus", "SKILL.md"))
@@ -868,82 +677,151 @@ func TestInstallerPlanInstallAndUninstallStagedAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	binary := []byte("#!/bin/sh\necho release-agentbus\n")
-	stage := t.TempDir()
-	canonicalStage, err := filepath.EvalSymlinks(stage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := commandEnv(t, map[string]string{
-		"PATH":                      "/usr/bin:/bin",
-		"AGENTBUS_RELEASE_BASE_URL": writeFakeRelease(t, version, binary, ""),
-	})
-	wantPaths := map[string]string{
-		"tools":  filepath.Join(canonicalStage, ".local", "bin", "agentbus"),
-		"claude": filepath.Join(canonicalStage, ".claude", "skills", "agentbus", "SKILL.md"),
-		"codex":  filepath.Join(canonicalStage, ".codex", "skills", "agentbus", "SKILL.md"),
-		"agy":    filepath.Join(canonicalStage, ".gemini", "config", "skills", "agentbus", "SKILL.md"),
+
+	tests := []struct {
+		name           string
+		target         string
+		staged         bool
+		useCodexHome   bool
+		useFakeRelease bool
+		relPaths       map[string]string
+	}{
+		{
+			name:     "claude",
+			target:   "claude",
+			staged:   true,
+			relPaths: map[string]string{"claude": filepath.Join(".claude", "skills", "agentbus", "SKILL.md")},
+		},
+		{
+			name:     "staged codex",
+			target:   "codex",
+			staged:   true,
+			relPaths: map[string]string{"codex": filepath.Join(".codex", "skills", "agentbus", "SKILL.md")},
+		},
+		{
+			name:     "agy",
+			target:   "agy",
+			staged:   true,
+			relPaths: map[string]string{"agy": filepath.Join(".gemini", "config", "skills", "agentbus", "SKILL.md")},
+		},
+		{
+			name:         "codex with CODEX_HOME",
+			target:       "codex",
+			useCodexHome: true,
+		},
+		{
+			name:           "staged all",
+			target:         "all",
+			staged:         true,
+			useFakeRelease: true,
+			relPaths: map[string]string{
+				"tools":  filepath.Join(".local", "bin", "agentbus"),
+				"claude": filepath.Join(".claude", "skills", "agentbus", "SKILL.md"),
+				"codex":  filepath.Join(".codex", "skills", "agentbus", "SKILL.md"),
+				"agy":    filepath.Join(".gemini", "config", "skills", "agentbus", "SKILL.md"),
+			},
+		},
 	}
 
-	planCmd := installerCommand(t, root, "--plan", "--target", "all", "--json", "--install-root", stage)
-	planCmd.Env = env
-	planOut, planErr, err := runCommand(planCmd)
-	if err != nil {
-		t.Fatalf("plan failed: %v stderr=%s stdout=%s", err, planErr, planOut)
-	}
-	planResult := decodeInstallerResult(t, planOut)
-	if len(planResult.Targets) != len(wantPaths) {
-		t.Fatalf("plan targets = %+v", planResult.Targets)
-	}
-	for target, wantPath := range wantPaths {
-		files := planResult.Targets[target].Files
-		if len(files) != 1 || files[0].Path != wantPath || files[0].SHA256 != "" {
-			t.Fatalf("plan %s files = %+v, want path=%q empty sha256", target, files, wantPath)
-		}
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			envOverrides := map[string]string{"PATH": "/usr/bin:/bin"}
+			extraArgs := []string{"--target", tc.target, "--json"}
+			wantPaths := make(map[string]string)
+			var untouchedPath string
 
-	installCmd := installerCommand(t, root, "--install", "--target", "all", "--json", "--install-root", stage)
-	installCmd.Env = env
-	installOut, installErr, err := runCommand(installCmd)
-	if err != nil {
-		t.Fatalf("install failed: %v stderr=%s stdout=%s", err, installErr, installOut)
-	}
-	installResult := decodeInstallerResult(t, installOut)
-	if len(installResult.Targets) != len(wantPaths) {
-		t.Fatalf("install targets = %+v", installResult.Targets)
-	}
-	for target, wantPath := range wantPaths {
-		files := installResult.Targets[target].Files
-		if len(files) != 1 || files[0].Path != wantPath || files[0].SHA256 == "" {
-			t.Fatalf("install %s files = %+v, want path=%q non-empty sha256", target, files, wantPath)
-		}
-		if target == "tools" {
-			gotBin, err := os.ReadFile(wantPath)
-			if err != nil {
-				t.Fatal(err)
+			if tc.staged {
+				stage := t.TempDir()
+				canonicalStage, err := filepath.EvalSymlinks(stage)
+				if err != nil {
+					t.Fatal(err)
+				}
+				extraArgs = append(extraArgs, "--install-root", stage)
+				ignoredCodexHome := t.TempDir()
+				envOverrides["CODEX_HOME"] = ignoredCodexHome
+				untouchedPath = filepath.Join(ignoredCodexHome, "skills")
+				for target, rel := range tc.relPaths {
+					wantPaths[target] = filepath.Join(canonicalStage, rel)
+				}
 			}
-			if !bytes.Equal(gotBin, binary) {
-				t.Fatalf("installed binary = %q, want %q", gotBin, binary)
+			if tc.useCodexHome {
+				home := t.TempDir()
+				codexHome := filepath.Join(t.TempDir(), "custom-codex")
+				envOverrides["HOME"] = home
+				envOverrides["CODEX_HOME"] = codexHome + "/"
+				wantPaths["codex"] = filepath.Join(codexHome, "skills", "agentbus", "SKILL.md")
+				untouchedPath = filepath.Join(home, ".codex")
 			}
-			if got := fileSHA256(t, wantPath); got != files[0].SHA256 {
-				t.Fatalf("tools sha256 = %s, want %s", got, files[0].SHA256)
+			if tc.useFakeRelease {
+				envOverrides["AGENTBUS_RELEASE_BASE_URL"] = writeFakeRelease(t, version, binary, "")
 			}
-			continue
-		}
-		assertInstalledSkillFile(t, wantPath, wantSkillBytes, files[0].SHA256)
-	}
 
-	uninstallCmd := installerCommand(t, root, "--uninstall", "--target", "all", "--json", "--install-root", stage)
-	uninstallCmd.Env = env
-	if stdout, stderr, err := runCommand(uninstallCmd); err != nil {
-		t.Fatalf("uninstall failed: %v stderr=%s stdout=%s", err, stderr, stdout)
-	}
-	if _, err := os.Stat(wantPaths["tools"]); !os.IsNotExist(err) {
-		t.Fatalf("tools binary still exists after uninstall: stat err=%v", err)
-	}
-	for _, target := range []string{"claude", "codex", "agy"} {
-		if _, err := os.Stat(filepath.Dir(wantPaths[target])); !os.IsNotExist(err) {
-			t.Fatalf("%s skill dir still exists after uninstall: stat err=%v", target, err)
-		}
+			env := commandEnv(t, envOverrides)
+			runOp := func(op string) installerResult {
+				t.Helper()
+				args := append([]string{"--" + op}, extraArgs...)
+				cmd := installerCommand(t, root, args...)
+				cmd.Env = env
+				stdout, stderr, err := runCommand(cmd)
+				if err != nil {
+					t.Fatalf("%s failed: %v stderr=%s stdout=%s", op, err, stderr, stdout)
+				}
+				res := decodeInstallerResult(t, stdout)
+				if res.Operation != op || res.Version != version || len(res.Targets) != len(wantPaths) {
+					t.Fatalf("%s result = %+v", op, res)
+				}
+				return res
+			}
+
+			planResult := runOp("plan")
+			for target, wantPath := range wantPaths {
+				files := planResult.Targets[target].Files
+				if len(files) != 1 || files[0].Path != wantPath || files[0].SHA256 != "" {
+					t.Fatalf("plan %s files = %+v, want path=%q empty sha256", target, files, wantPath)
+				}
+				if _, err := os.Stat(wantPath); !os.IsNotExist(err) {
+					t.Fatalf("plan wrote %s: stat err=%v", wantPath, err)
+				}
+			}
+
+			installResult := runOp("install")
+			for target, wantPath := range wantPaths {
+				files := installResult.Targets[target].Files
+				if len(files) != 1 || files[0].Path != wantPath || files[0].SHA256 == "" {
+					t.Fatalf("install %s files = %+v, want path=%q non-empty sha256", target, files, wantPath)
+				}
+				if target == "tools" {
+					gotBin, err := os.ReadFile(wantPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(gotBin, binary) {
+						t.Fatalf("installed binary = %q, want %q", gotBin, binary)
+					}
+					if got := fileSHA256(t, wantPath); got != files[0].SHA256 {
+						t.Fatalf("tools sha256 = %s, want %s", got, files[0].SHA256)
+					}
+					continue
+				}
+				assertInstalledSkillFile(t, wantPath, wantSkillBytes, files[0].SHA256)
+			}
+			if untouchedPath != "" {
+				if _, err := os.Stat(untouchedPath); !os.IsNotExist(err) {
+					t.Fatalf("install unexpectedly touched %s: stat err=%v", untouchedPath, err)
+				}
+			}
+
+			_ = runOp("uninstall")
+			for target, wantPath := range wantPaths {
+				checkPath := filepath.Dir(wantPath)
+				if target == "tools" {
+					checkPath = wantPath
+				}
+				if _, err := os.Stat(checkPath); !os.IsNotExist(err) {
+					t.Fatalf("%s path %s still exists after uninstall: stat err=%v", target, checkPath, err)
+				}
+			}
+		})
 	}
 }
 
