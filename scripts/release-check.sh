@@ -32,13 +32,14 @@ if [[ "$TAG" != "$EXPECTED_TAG" ]]; then
   exit 1
 fi
 
-decode_installer_json() {
-  local expected_operation=$1
-  local raw
-  raw=$(cat)
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'release-check: python3 is required to validate JSON output\n' >&2
+  exit 2
+fi
 
-  if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$raw" | EXPECTED_OPERATION=$expected_operation python3 -c '
+decode_installer_json() {
+  EXPECTED_OPERATION=$1 python3 -c '
+import hashlib
 import json
 import os
 import sys
@@ -69,60 +70,44 @@ if doc.get("operation") != expected_operation:
 targets = doc.get("targets")
 if not isinstance(targets, dict):
     fail("targets is not an object")
-tools = targets.get("tools")
-if not isinstance(tools, dict):
-    fail("targets.tools is not an object")
-files = tools.get("files")
-if not isinstance(files, list) or not files:
-    fail("targets.tools.files[0] is missing")
-first_file = files[0]
-if not isinstance(first_file, dict):
-    fail("targets.tools.files[0] is not an object")
-sha256 = first_file.get("sha256")
-if not isinstance(sha256, str) or not sha256:
-    fail("targets.tools.files[0].sha256 is missing")
+for target in ("tools", "claude", "codex", "agy"):
+    target_doc = targets.get(target)
+    if not isinstance(target_doc, dict):
+        fail(f"targets.{target} is not an object")
+    files = target_doc.get("files")
+    if not isinstance(files, list) or not files:
+        fail(f"targets.{target}.files[0] is missing")
+    for index, file_doc in enumerate(files):
+        if not isinstance(file_doc, dict):
+            fail(f"targets.{target}.files[{index}] is not an object")
+        path = file_doc.get("path")
+        if not isinstance(path, str) or not path:
+            fail(f"targets.{target}.files[{index}].path is missing")
+        sha256 = file_doc.get("sha256")
+        if not isinstance(sha256, str) or not sha256:
+            fail(f"targets.{target}.files[{index}].sha256 is missing")
+        if not os.path.isfile(path):
+            fail(f"staged file missing for targets.{target}.files[{index}]: {path}")
+        try:
+            with open(path, "rb") as staged_file:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: staged_file.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                actual = digest.hexdigest()
+        except OSError as exc:
+            fail(f"cannot hash staged {target} file {path}: {exc}")
+        if actual != sha256:
+            fail(f"staged hash mismatch for targets.{target}.files[{index}] {path}: got {actual}, want {sha256}")
 
 version = doc.get("version")
 if not isinstance(version, str) or not version:
     fail("version is missing")
 print(version)
 '
-    return
-  fi
-
-  if command -v jq >/dev/null 2>&1; then
-    local version
-    if ! version=$(printf '%s' "$raw" | jq -er -s --arg operation "$expected_operation" '
-      def fail($message): error("release-check: installer stdout failed JSON validation: " + $message);
-      if length != 1 then fail("not a single JSON document") else .[0] end
-      | if type != "object" then fail("top-level value is not an object") else . end
-      | if .schema != 1 then fail("schema mismatch") else . end
-      | if .name != "agentbus" then fail("name mismatch") else . end
-      | if .kind != "delegated" then fail("kind mismatch") else . end
-      | if .operation != $operation then fail("operation mismatch") else . end
-      | if (.targets | type) != "object" then fail("targets is not an object") else . end
-      | if (.targets.tools | type) != "object" then fail("targets.tools is not an object") else . end
-      | if (.targets.tools.files | type) != "array" or (.targets.tools.files | length) < 1 then fail("targets.tools.files[0] is missing") else . end
-      | if (.targets.tools.files[0] | type) != "object" then fail("targets.tools.files[0] is not an object") else . end
-      | if (.targets.tools.files[0].sha256 | type) != "string" or .targets.tools.files[0].sha256 == "" then fail("targets.tools.files[0].sha256 is missing") else . end
-      | if (.version | type) != "string" or .version == "" then fail("version is missing") else .version end
-    '); then
-      return 1
-    fi
-    printf '%s\n' "$version"
-    return
-  fi
-
-  printf 'release-check: python3 or jq is required to validate installer JSON output\n' >&2
-  return 2
 }
 
 decode_cli_version() {
-  local raw
-  raw=$(cat)
-
-  if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$raw" | python3 -c '
+  python3 -c '
 import json
 import sys
 
@@ -142,25 +127,6 @@ if not isinstance(version, str) or not version:
     fail("version is missing")
 print(version)
 '
-    return
-  fi
-
-  if command -v jq >/dev/null 2>&1; then
-    local version
-    if ! version=$(printf '%s' "$raw" | jq -er -s '
-      def fail($message): error("release-check: CLI stdout failed JSON validation: " + $message);
-      if length != 1 then fail("not a single JSON document") else .[0] end
-      | if type != "object" then fail("top-level value is not an object") else . end
-      | if (.version | type) != "string" or .version == "" then fail("version is missing") else .version end
-    '); then
-      return 1
-    fi
-    printf '%s\n' "$version"
-    return
-  fi
-
-  printf 'release-check: python3 or jq is required to validate CLI JSON output\n' >&2
-  return 2
 }
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/agentbus-release-check.XXXXXX")
@@ -169,7 +135,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-INSTALL_JSON=$("$ROOT/install-skill.sh" --install --target tools --json --install-root "$STAGE")
+INSTALL_JSON=$("$ROOT/install-skill.sh" --install --target all --json --install-root "$STAGE")
 INSTALL_VERSION=$(printf '%s' "$INSTALL_JSON" | decode_installer_json "install")
 if [[ "$INSTALL_VERSION" != "$VERSION" ]]; then
   printf 'release-check: installer version mismatch: got %s, want %s\n' "$INSTALL_VERSION" "$VERSION" >&2

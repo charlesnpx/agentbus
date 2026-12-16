@@ -7,16 +7,33 @@ jobs, supervises their process groups, and exposes a small JSON-RPC interface.
 
 Agentbus depends on nothing in the delegate/convo-relay/witness set.
 
-`delegate` imports `github.com/charlesnpx/agentbus/client`, pins a released
-Agentbus version; changes to the client API require coordinated consumer updates.
+`delegate` is deprecated; generic task submission and the operator/agent skill
+now live directly in Agentbus (starting in 0.21.0).
 
 `convo-relay` embeds `github.com/charlesnpx/agentbus/engine` and its adapters;
 changes to those packages or their APIs can break its build.
 
-Version 0.18.0 serves protocol version 4 and uses store format 2. The published
+Version 0.21.0 serves protocol version 4 and uses store format 2. The published
 contract is [docs/protocol.md](docs/protocol.md). See
 [docs/deployment-0.18.md](docs/deployment-0.18.md) for fresh deployment and
 [docs/operations.md](docs/operations.md) for ongoing operation.
+
+## Installation
+
+Install the `agentbus` binary and first-party `agentbus` skill (`claude`,
+`codex`, and `agy`) through `mise-en-place`:
+
+~~~sh
+mise-en-place install agentbus
+~~~
+
+Or run the delegated installer directly from this repository:
+
+~~~sh
+./install-skill.sh --install --target all --json
+~~~
+
+`--target` accepts `claude`, `codex`, `agy`, `tools`, or `all`.
 
 ## CLI
 
@@ -25,6 +42,7 @@ agentbus version | --version | -V [--json]
 agentbus --help
 agentbus backends [--json]
 agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]
+agentbus submit --backend <name> --prompt-file <path|-> [--cwd <abs-path>] [--workspace-key <key>] [--intent inspect|edit] [--no-steer] [--model <id>] [--effort <level>] [--timeout <duration>] [--schema-file <path>] [--request-id <id>] [--resume <job-id>] [--retain-session] [--tag <key=value>]... [--json]
 agentbus status [<job-id>] [--tag <key=value>] [--state <state>] [--workspace-key <key>] [--limit <n>] [--before <cursor> | --all] [--json]
 agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]
 agentbus transcript <job-id> [--follow] [--kind <kind>] [--since <timestamp>] [--since-ordinal <n>] [--last <n>] [--limit <n>] [--json]
@@ -84,9 +102,43 @@ Repeatable filters such as `--tag` and `--state` keep accepting multiple values.
 Successful status and transcript reads exit zero for every stored job state;
 result and cancellation commands use the outcome codes in the operations guide.
 
-Delegate submits tasks and reviews through the typed `job.submit` method;
-Agentbus provides status, result, cancel, and steer commands. There is no
-Agentbus CLI submit command.
+### Submit
+
+`agentbus submit` prepares a `job.submit` request, validates flags, prompt
+bytes, `--schema-file` JSON, and the 4 MiB JSON-RPC frame limit before
+connecting to the daemon, and always writes one JSON receipt line to stdout
+(`--json` is accepted as a no-op). Diagnostics, queued-position notices, and
+failure details (always including `requestId` once resolved) go to stderr.
+
+~~~sh
+agentbus submit --backend codex --cwd /abs/path/to/repo \
+  --intent inspect --timeout 15m --tag run=example \
+  --prompt-file /path/to/prompt.txt --request-id example-1
+~~~
+
+- `--backend <name>` and `--prompt-file <path|->` are required (`-` reads
+  stdin).
+- `--cwd <abs-path>` defaults to the current working directory. `--workspace-key
+  <key>` is optional and defaults to `agentbus-v1-<sha256>` derived from the
+  canonical `--cwd`.
+- `--intent inspect|edit` defaults to `inspect`. Tasks submitted through
+  `agentbus submit` are steerable unless `--no-steer` is set.
+- Optional `--model`, `--effort`, `--timeout` (default 2h, `0`/`0s` unlimited,
+  positive values up to 4h with explicit units), `--schema-file`,
+  `--request-id`, `--resume <job-id>`, `--retain-session`, and repeatable
+  `--tag <key=value>` map to `TaskSpec`.
+- For idempotent replay after an ambiguous failure, reuse the same
+  `--request-id`, logical workspace, and immutable task specification; a
+  matching replay returns the existing job with `deduplicated: true`. `agentbus
+  submit` never retries automatically.
+- `agentbus task` is a deprecated alias that forwards to `agentbus submit` and
+  prints a one-line deprecation notice to stderr on execution (silent on
+  `--help`).
+
+Exit codes for `agentbus submit`: `0` admitted, `1` input/content/backend/RPC/transport/receipt
+error (including missing or ineligible `--resume` targets, which return
+`invalid_task_spec`), `2` invalid CLI usage, `11` daemon startup failure, `19`
+`queue_full`.
 
 The daemon runs at most 12 jobs at once and 12 per backend by default, and keeps
 up to 64 additional jobs waiting. These are starting values, not measured

@@ -1,19 +1,21 @@
 # Agentbus ADR index
 
-ADR-15 records the release decision. Earlier ADRs are historical, including
-ADR-14's conflicting protocol, sandbox, cache, retention, and deployment rules.
-No additional release decision is delegated to an earlier ADR.
+ADR-15 and ADR-16 record the current release decisions. Earlier ADRs are
+historical, including ADR-14's conflicting protocol, sandbox, cache, retention,
+deployment, and `delegate`/`agentbus` boundary rules. No additional release
+decision is delegated to an earlier ADR.
 
 ## Current
 
 | ADR | Decision |
 | --- | --- |
 | [ADR-15](ADR-15-protocol4-intent.md) | Protocol 4, format 2, explicit intent, one execution policy, normal caches, and owned conversation homes. |
+| [ADR-16](ADR-16-cli-submit-and-skill.md) | First-party `agentbus submit` CLI (with deprecated `task` alias), `agentbus` skill, and multi-target installer. |
 
 ## Historical
 
 These records are retained as decision history. ADR-14 superseded earlier
-decisions in its time; ADR-15 defines the current release.
+decisions in its time; ADR-15 and ADR-16 define the current release.
 
 | ADR | Historical decision |
 | --- | --- |

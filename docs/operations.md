@@ -1,7 +1,8 @@
 # Agentbus operations
 
-This runbook covers Agentbus 0.18.0, protocol 4, and format 2 on macOS and
-Linux. Stop the previous daemon and select a fresh state root before upgrading;
+This runbook covers Agentbus 0.21.0 (protocol 4 and store format 2, introduced
+in 0.18.0) on macOS and Linux. Stop the previous daemon and select a fresh
+state root before upgrading;
 there is no migration or import of old jobs, bindings, results, or sessions.
 The default root is `$XDG_STATE_HOME/agentbus/v2`, or
 `~/.local/state/agentbus/v2` when XDG_STATE_HOME is unset. An explicit
@@ -99,9 +100,13 @@ versions. A registered backend that cannot run fails when the daemon starts its
 session, with the applicable failure class. A hello response describes
 configured backends; it does not establish that a backend can start a session.
 
-Submitting work is a typed job.submit request. The CLI intentionally has no
-submit subcommand. Use a compatible client to prepare compound identity and
-send that request.
+Submitting work uses `agentbus submit` (or a Go caller using
+`client.JobSubmit`), which prepares compound identity (`workspaceKey`
+defaulting to `agentbus-v1-<sha256>` of canonical `--cwd`, plus an explicit or
+generated `requestId`), validates the prompt, schema, and 4 MiB request frame
+before connecting, sends `job.submit`, and writes one JSON receipt line to
+stdout (`--json` is a no-op). `agentbus task` is a deprecated alias forwarding
+to `agentbus submit` with a stderr deprecation notice on execution.
 
 ## Restart and recovery
 
@@ -197,7 +202,10 @@ schema compliance:
 | 19 | submission rejected because the daemon's waiting queue is full |
 
 Code 16 is observation timeout; 17 and 18 are rejected and unknown steering
-receipts. Codes 8, 9, and 12 are not assigned.
+receipts. Codes 8, 9, and 12 are not assigned. Exit code 10 (`unknown_job`)
+applies to job read and control commands (`status`, `result`, `transcript`,
+`cancel`, `wait`, `steer`, `session discard`); a missing or ineligible
+`--resume` target on `agentbus submit` returns `invalid_task_spec` and exits 1.
 
 `agentbus steer` exits 17 for a rejected receipt and 18 for an unknown-delivery receipt.
 
