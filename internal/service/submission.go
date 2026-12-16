@@ -123,6 +123,18 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 				return jobstore.Record{}, err
 			}
 		}
+		rootJobID := id
+		origin := cloneJobOrigin(spec.Origin)
+		if spec.ParentJobID != "" {
+			parent, err := lookup(spec.ParentJobID)
+			if err != nil {
+				return jobstore.Record{}, fmt.Errorf("parent job %q: %w", spec.ParentJobID, err)
+			}
+			rootJobID = effectiveRootJobID(parent)
+			if origin == nil && parent.Origin != nil {
+				origin = cloneJobOrigin(parent.Origin)
+			}
+		}
 		// Production Server instances never mutate their private configured
 		// backend map after New. Capture the admitted adapter with this new job
 		// so execution does not repeat a backend map lookup after queueing.
@@ -150,6 +162,9 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 			CWD:           canonicalCWD,
 			Intent:        spec.Intent,
 			RetainSession: spec.RetainSession,
+			ParentJobID:   spec.ParentJobID,
+			RootJobID:     rootJobID,
+			Origin:        origin,
 		}, nil
 	})
 	if err != nil {
@@ -249,7 +264,7 @@ func parseJobSubmitInput(raw json.RawMessage) (jobSubmitInput, error) {
 	}
 	for name := range input.taskSpec {
 		switch name {
-		case "backend", "cwd", "intent", "prompt", "inputMode", "resumeJobId", "retainSession", "model", "effort", "outputSchema", "tags", "timeoutMs":
+		case "backend", "cwd", "intent", "prompt", "inputMode", "resumeJobId", "retainSession", "parentJobId", "origin", "model", "effort", "outputSchema", "tags", "timeoutMs":
 		default:
 			return jobSubmitInput{}, fmt.Errorf("json: unknown field %q", name)
 		}
@@ -273,7 +288,7 @@ func validateNewTaskSpec(spec protocol.TaskSpec, raw map[string]json.RawMessage)
 			return fmt.Errorf("taskSpec missing required field %s", required)
 		}
 	}
-	for _, optional := range []string{"inputMode", "resumeJobId", "retainSession", "model", "effort", "outputSchema", "tags", "timeoutMs"} {
+	for _, optional := range []string{"inputMode", "resumeJobId", "retainSession", "parentJobId", "origin", "model", "effort", "outputSchema", "tags", "timeoutMs"} {
 		value, present := raw[optional]
 		if present && string(value) == "null" {
 			return fmt.Errorf("taskSpec.%s cannot be null", optional)
@@ -295,6 +310,12 @@ func validateNewTaskSpec(spec protocol.TaskSpec, raw map[string]json.RawMessage)
 	}
 	if _, supplied := raw["resumeJobId"]; supplied && strings.TrimSpace(spec.ResumeJobID) == "" {
 		return errors.New("taskSpec.resumeJobId must name a job")
+	}
+	if _, supplied := raw["parentJobId"]; supplied && strings.TrimSpace(spec.ParentJobID) == "" {
+		return errors.New("taskSpec.parentJobId must name a job")
+	}
+	if err := validateJobOrigin(spec.Origin); err != nil {
+		return err
 	}
 	if tags, supplied := raw["tags"]; supplied {
 		var values map[string]json.RawMessage
@@ -383,6 +404,9 @@ func jobSubmitResult(record jobstore.Record, deduplicated bool, timeout *engine.
 		State:        record.State,
 		Deduplicated: deduplicated,
 		Timeout:      engine.CloneTimeoutResolution(timeout),
+		ParentJobID:  record.ParentJobID,
+		RootJobID:    effectiveRootJobID(record),
+		Origin:       cloneJobOrigin(record.Origin),
 	}
 }
 

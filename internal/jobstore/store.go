@@ -138,6 +138,11 @@ type Record struct {
 	// observation. An omitted value means the job never produced a resumable
 	// backend session; it is not an unknown-session marker.
 	BackendSessionID   string                        `json:"backendSessionId,omitempty"`
+	ProviderSessionID  string                        `json:"providerSessionId,omitempty"`
+	ProviderSessionDir string                        `json:"providerSessionDir,omitempty"`
+	ParentJobID        string                        `json:"parentJobId,omitempty"`
+	RootJobID          string                        `json:"rootJobId,omitempty"`
+	Origin             *protocol.JobOrigin           `json:"origin,omitempty"`
 	SessionDiscardedAt *time.Time                    `json:"sessionDiscardedAt,omitempty"`
 	RetainSession      bool                          `json:"retainSession,omitempty"`
 	ModelReported      string                        `json:"modelReported,omitempty"`
@@ -967,16 +972,17 @@ func (store *Store) ClearProcessClaim(id string) error {
 // MarkStarting commits the private no-relaunch marker before a caller spawns
 // a backend process. Only queued jobs may make this transition.
 func (store *Store) MarkStarting(id string) (Record, error) {
-	return store.MarkStartingWithSelection(id, protocol.InvocationSelection{})
+	return store.MarkStartingWithSelection(id, protocol.InvocationSelection{}, "")
 }
 
-// MarkStartingWithSelection commits the starting marker and immutable invocation
-// selection atomically before a caller spawns a backend process.
-// Only queued jobs may make this transition.
-func (store *Store) MarkStartingWithSelection(id string, selection protocol.InvocationSelection) (Record, error) {
+// MarkStartingWithSelection commits the starting marker, immutable invocation
+// selection, and optional provider session directory atomically before a caller
+// spawns a backend process. Only queued jobs may make this transition.
+func (store *Store) MarkStartingWithSelection(id string, selection protocol.InvocationSelection, providerSessionDir string) (Record, error) {
 	if err := validateJobID(id); err != nil {
 		return Record{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	providerSessionDir = strings.TrimSpace(providerSessionDir)
 
 	var result Record
 	err := store.update(func(tx *bolt.Tx) error {
@@ -1015,6 +1021,9 @@ func (store *Store) MarkStartingWithSelection(id string, selection protocol.Invo
 		next.StartedAt = &now
 		next.UpdatedAt = now
 		next.Selection = &selection
+		if providerSessionDir != "" {
+			next.ProviderSessionDir = providerSessionDir
+		}
 		normalizeRecord(&next)
 		if err := validateRecord(next); err != nil {
 			return err
@@ -1107,6 +1116,7 @@ func (store *Store) RecordBackendSessionID(id, sessionID string) (Record, error)
 
 		next := current
 		next.BackendSessionID = sessionID
+		next.ProviderSessionID = sessionID
 		next.UpdatedAt = time.Now().UTC()
 		normalizeRecord(&next)
 		if err := validateRecord(next); err != nil {
@@ -1391,6 +1401,11 @@ func (store *Store) MarkTerminal(id string, terminal TerminalUpdate) (Record, er
 		} else if terminal.BackendSessionID != "" {
 			next.BackendSessionID = terminal.BackendSessionID
 		}
+		if strings.TrimSpace(terminal.BackendSessionID) != "" {
+			next.ProviderSessionID = terminal.BackendSessionID
+		} else if next.ProviderSessionID == "" && strings.TrimSpace(current.BackendSessionID) != "" {
+			next.ProviderSessionID = current.BackendSessionID
+		}
 		next.FailureClass = terminal.FailureClass
 		next.FailureReason = terminal.FailureReason
 		next.FailureProviderCode = terminal.FailureProviderCode
@@ -1491,6 +1506,7 @@ func decodeRecord(encoded []byte, expectedID string) (Record, error) {
 func normalizeNewRecord(record *Record, now time.Time) {
 	record.State = protocol.PublicStateQueued
 	record.BackendSessionID = ""
+	record.ProviderSessionID = ""
 	if record.Cleanup == "" {
 		record.Cleanup = protocol.CleanupClean
 	}
@@ -1517,6 +1533,10 @@ func normalizeRecord(record *Record) {
 	if record.ProcessClaim != nil {
 		claim := *record.ProcessClaim
 		record.ProcessClaim = &claim
+	}
+	if record.Origin != nil {
+		origin := *record.Origin
+		record.Origin = &origin
 	}
 	if record.Diagnostics == nil {
 		record.Diagnostics = []string{}
@@ -1550,6 +1570,9 @@ func validateRecord(record Record) error {
 	// uncertain cleanup without signaling. New claims are validated on write.
 	if record.BackendSessionID != "" && strings.TrimSpace(record.BackendSessionID) == "" {
 		return fmt.Errorf("%w: backend session id cannot be whitespace", ErrInvalid)
+	}
+	if record.ProviderSessionID != "" && strings.TrimSpace(record.ProviderSessionID) == "" {
+		return fmt.Errorf("%w: provider session id cannot be whitespace", ErrInvalid)
 	}
 	if !record.Cleanup.Valid() {
 		return fmt.Errorf("%w: invalid cleanup %q", ErrInvalid, record.Cleanup)
