@@ -47,6 +47,26 @@ func (guard *readinessPublicationGuard) Ready(ctx context.Context, reporter *dae
 	return reporter.Ready(canonicalRoot, socketPath)
 }
 
+var isolatedCallerEnvVars = []string{
+	"CLAUDE_CODE_SESSION_ID",
+	"CODEX_THREAD_ID",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	"ANTIGRAVITY_TRAJECTORY_ID",
+	"AGENTBUS_JOB_ID",
+	"AGENTBUS_PARENT_JOB_ID",
+	"AGENTBUS_ORIGIN_HARNESS",
+	"AGENTBUS_ORIGIN_SESSION_ID",
+}
+
+func unsetCallerEnv() error {
+	var err error
+	for _, name := range isolatedCallerEnvVars {
+		err = errors.Join(err, os.Unsetenv(name))
+	}
+	return err
+}
+
 // Serve runs the version-4 service while preserving the launcher's readiness
 // FD protocol. The readiness frame is published only after service has bound
 // its socket and completed restart reconciliation.
@@ -61,7 +81,7 @@ func Serve(ctx context.Context, cfg Config) error {
 	if hasReporter {
 		defer reporter.Close()
 	}
-	if err := daemonlaunch.UnsetCallerEnv(); err != nil {
+	if err := unsetCallerEnv(); err != nil {
 		reportStartupFailure(reporter, err)
 		return err
 	}

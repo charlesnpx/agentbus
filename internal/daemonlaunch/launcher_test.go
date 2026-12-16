@@ -88,58 +88,6 @@ func TestLaunchStarterFailureWritesStartupDiagnostic(t *testing.T) {
 	}
 }
 
-func TestLaunchEnvStripsCallerHarnessAndLineageVars(t *testing.T) {
-	base := []string{
-		"PATH=/usr/bin",
-		"CLAUDE_CODE_SESSION_ID=claude-1",
-		"CODEX_THREAD_ID=codex-1",
-		"ANTIGRAVITY_CONVERSATION_ID=agy-1",
-		"ANTIGRAVITY_ROOT_CONVERSATION_ID=agy-root-1",
-		"ANTIGRAVITY_TRAJECTORY_ID=agy-traj-1",
-		"AGENTBUS_JOB_ID=job_caller",
-		"AGENTBUS_PARENT_JOB_ID=job_parent",
-		"AGENTBUS_ORIGIN_HARNESS=agy",
-		"AGENTBUS_ORIGIN_SESSION_ID=conv-1",
-		"ANTIGRAVITY_AGENTAPI_EXE=/usr/local/bin/agentapi",
-		"ANTIGRAVITY_LS_PORT=41234",
-		"CODEX_HOME=/tmp/codex-home",
-		"AGENTBUS_DEFAULT_CODEX_MODEL=gpt-5",
-	}
-	got := launchEnv(base, "/tmp/agentbus-state", context.Background())
-	gotMap := make(map[string]string, len(got))
-	for _, entry := range got {
-		k, v, _ := strings.Cut(entry, "=")
-		gotMap[k] = v
-	}
-	for _, stripped := range []string{
-		"CLAUDE_CODE_SESSION_ID",
-		"CODEX_THREAD_ID",
-		"ANTIGRAVITY_CONVERSATION_ID",
-		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
-		"ANTIGRAVITY_TRAJECTORY_ID",
-		"AGENTBUS_JOB_ID",
-		"AGENTBUS_PARENT_JOB_ID",
-		"AGENTBUS_ORIGIN_HARNESS",
-		"AGENTBUS_ORIGIN_SESSION_ID",
-	} {
-		if _, present := gotMap[stripped]; present {
-			t.Fatalf("launchEnv retained stripped var %s=%q", stripped, gotMap[stripped])
-		}
-	}
-	for wantKey, wantVal := range map[string]string{
-		"PATH":                         "/usr/bin",
-		"ANTIGRAVITY_AGENTAPI_EXE":     "/usr/local/bin/agentapi",
-		"ANTIGRAVITY_LS_PORT":          "41234",
-		"CODEX_HOME":                   "/tmp/codex-home",
-		"AGENTBUS_STATE_ROOT":          "/tmp/agentbus-state",
-		"AGENTBUS_DEFAULT_CODEX_MODEL": "gpt-5",
-	} {
-		if gotMap[wantKey] != wantVal {
-			t.Fatalf("launchEnv[%s] = %q, want %q", wantKey, gotMap[wantKey], wantVal)
-		}
-	}
-}
-
 func TestLaunchSetsid(t *testing.T) {
 	root := shortLaunchTempDir(t)
 	result, err := Launch(context.Background(), helperLaunchOptions(t, root, "ready", "", 2*time.Second))

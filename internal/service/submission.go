@@ -126,18 +126,11 @@ func (s *Server) handleJobSubmit(raw json.RawMessage) requestOutcome {
 		rootJobID := id
 		origin := cloneJobOrigin(spec.Origin)
 		if spec.ParentJobID != "" {
-			if lookup == nil {
-				return jobstore.Record{}, errors.New("parent job lookup is unavailable")
-			}
 			parent, err := lookup(spec.ParentJobID)
 			if err != nil {
 				return jobstore.Record{}, fmt.Errorf("parent job %q: %w", spec.ParentJobID, err)
 			}
-			if parent.RootJobID != "" {
-				rootJobID = parent.RootJobID
-			} else {
-				rootJobID = parent.JobID
-			}
+			rootJobID = effectiveRootJobID(parent)
 			if origin == nil && parent.Origin != nil {
 				origin = cloneJobOrigin(parent.Origin)
 			}
@@ -318,10 +311,8 @@ func validateNewTaskSpec(spec protocol.TaskSpec, raw map[string]json.RawMessage)
 	if _, supplied := raw["resumeJobId"]; supplied && strings.TrimSpace(spec.ResumeJobID) == "" {
 		return errors.New("taskSpec.resumeJobId must name a job")
 	}
-	if _, supplied := raw["parentJobId"]; supplied {
-		if err := validateOpaqueIdentity("taskSpec.parentJobId", spec.ParentJobID); err != nil {
-			return err
-		}
+	if _, supplied := raw["parentJobId"]; supplied && strings.TrimSpace(spec.ParentJobID) == "" {
+		return errors.New("taskSpec.parentJobId must name a job")
 	}
 	if err := validateJobOrigin(spec.Origin); err != nil {
 		return err

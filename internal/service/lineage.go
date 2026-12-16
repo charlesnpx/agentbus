@@ -5,14 +5,12 @@ package service
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/charlesnpx/agentbus/internal/jobstore"
 	"github.com/charlesnpx/agentbus/internal/protocol"
@@ -45,10 +43,7 @@ func effectiveRootJobID(record jobstore.Record) string {
 	if record.RootJobID != "" {
 		return record.RootJobID
 	}
-	if record.ParentJobID == "" {
-		return record.JobID
-	}
-	return ""
+	return record.JobID
 }
 
 func projectedProviderSessionID(record jobstore.Record) string {
@@ -66,32 +61,15 @@ func cloneJobOrigin(origin *protocol.JobOrigin) *protocol.JobOrigin {
 	return &copied
 }
 
-func validateOpaqueIdentity(field, value string) error {
-	if value == "" || len(value) > 256 || !utf8.ValidString(value) {
-		return fmt.Errorf("%s must be non-empty valid UTF-8 of at most 256 bytes", field)
-	}
-	for _, r := range value {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return fmt.Errorf("%s contains whitespace or a control character", field)
-		}
-	}
-	return nil
-}
-
 func validateJobOrigin(origin *protocol.JobOrigin) error {
 	if origin == nil {
 		return nil
 	}
-	if err := validateOpaqueIdentity("taskSpec.origin.harness", origin.Harness); err != nil {
-		return err
+	if !validSelectionValue(origin.Harness) || len(origin.Harness) > 256 || strings.ContainsFunc(origin.Harness, unicode.IsSpace) {
+		return errors.New("taskSpec.origin.harness must be non-empty valid UTF-8 of at most 256 bytes without whitespace or control characters")
 	}
-	if strings.TrimSpace(origin.SessionID) == "" || len(origin.SessionID) > 256 || !utf8.ValidString(origin.SessionID) {
-		return errors.New("taskSpec.origin.sessionId must be non-empty valid UTF-8 of at most 256 bytes")
-	}
-	for _, r := range origin.SessionID {
-		if unicode.IsControl(r) {
-			return errors.New("taskSpec.origin.sessionId contains a control character")
-		}
+	if !validSelectionValue(origin.SessionID) || len(origin.SessionID) > 256 {
+		return errors.New("taskSpec.origin.sessionId must be non-empty valid UTF-8 of at most 256 bytes without control characters")
 	}
 	return nil
 }

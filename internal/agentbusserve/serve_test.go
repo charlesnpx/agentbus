@@ -29,22 +29,45 @@ func TestCancellationDoesNotMaskTypedBootstrapFailure(t *testing.T) {
 }
 
 func TestServeUnsetsCallerHarnessEnv(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "claude-leak")
-	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-leak")
-	t.Setenv("AGENTBUS_JOB_ID", "job_leak")
-	t.Setenv("ANTIGRAVITY_AGENTAPI_EXE", "/bin/keep")
+	stateRoot := t.TempDir()
+	stripped := map[string]string{
+		"CLAUDE_CODE_SESSION_ID":           "claude-leak",
+		"CODEX_THREAD_ID":                  "codex-leak",
+		"ANTIGRAVITY_CONVERSATION_ID":      "agy-leak",
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root-leak",
+		"ANTIGRAVITY_TRAJECTORY_ID":        "agy-traj-leak",
+		"AGENTBUS_JOB_ID":                  "job_leak",
+		"AGENTBUS_PARENT_JOB_ID":           "job_parent_leak",
+		"AGENTBUS_ORIGIN_HARNESS":          "agy",
+		"AGENTBUS_ORIGIN_SESSION_ID":       "conv-leak",
+	}
+	preserved := map[string]string{
+		"ANTIGRAVITY_AGENTAPI_EXE":     "/bin/keep",
+		"ANTIGRAVITY_LS_ADDRESS":       "127.0.0.1:41234",
+		"CODEX_HOME":                   "/tmp/codex-home",
+		"AGENTBUS_STATE_ROOT":          stateRoot,
+		"AGENTBUS_CODEX_DEFAULT_MODEL": "gpt-5",
+	}
+	for key, val := range stripped {
+		t.Setenv(key, val)
+	}
+	for key, val := range preserved {
+		t.Setenv(key, val)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := Serve(ctx, Config{StateRoot: t.TempDir()}); err != nil {
+	if err := Serve(ctx, Config{StateRoot: stateRoot}); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
-	for _, key := range []string{"CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "AGENTBUS_JOB_ID"} {
+	for key := range stripped {
 		if got, present := os.LookupEnv(key); present {
 			t.Fatalf("Serve left %s=%q set", key, got)
 		}
 	}
-	if got := os.Getenv("ANTIGRAVITY_AGENTAPI_EXE"); got != "/bin/keep" {
-		t.Fatalf("ANTIGRAVITY_AGENTAPI_EXE = %q, want /bin/keep", got)
+	for key, want := range preserved {
+		if got := os.Getenv(key); got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
 	}
 }

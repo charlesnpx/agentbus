@@ -972,19 +972,13 @@ func (store *Store) ClearProcessClaim(id string) error {
 // MarkStarting commits the private no-relaunch marker before a caller spawns
 // a backend process. Only queued jobs may make this transition.
 func (store *Store) MarkStarting(id string) (Record, error) {
-	return store.MarkStartingWithSelection(id, protocol.InvocationSelection{})
+	return store.MarkStartingWithSelection(id, protocol.InvocationSelection{}, "")
 }
 
-// MarkStartingWithSelection commits the starting marker and immutable invocation
-// selection atomically before a caller spawns a backend process.
-// Only queued jobs may make this transition.
-func (store *Store) MarkStartingWithSelection(id string, selection protocol.InvocationSelection) (Record, error) {
-	return store.MarkStartingWithSessionDir(id, selection, "")
-}
-
-// MarkStartingWithSessionDir commits the starting marker, immutable invocation
-// selection, and optional provider session directory atomically before launch.
-func (store *Store) MarkStartingWithSessionDir(id string, selection protocol.InvocationSelection, providerSessionDir string) (Record, error) {
+// MarkStartingWithSelection commits the starting marker, immutable invocation
+// selection, and optional provider session directory atomically before a caller
+// spawns a backend process. Only queued jobs may make this transition.
+func (store *Store) MarkStartingWithSelection(id string, selection protocol.InvocationSelection, providerSessionDir string) (Record, error) {
 	if err := validateJobID(id); err != nil {
 		return Record{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}

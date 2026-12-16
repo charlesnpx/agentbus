@@ -9,9 +9,12 @@ type BackendInspection = protocol.BackendInspectionWire
 type BackendInspectResult = protocol.BackendInspectResult
 type HelloResult = protocol.HelloResult
 
+// JobOrigin is the client-facing alias of protocol.JobOrigin, recording
+// caller-supplied provenance for a job.
+type JobOrigin = protocol.JobOrigin
+
 // TaskSpec is the client-facing alias of protocol.TaskSpec, including its
 // optional RetainSession declaration.
-type JobOrigin = protocol.JobOrigin
 type TaskSpec = protocol.TaskSpec
 type InputMode = protocol.InputMode
 type JobSubmitParams = protocol.JobSubmitParams

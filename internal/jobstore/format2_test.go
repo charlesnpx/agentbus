@@ -128,7 +128,7 @@ func TestStartingSelectionIsAtomicAndAgreesWithTask(t *testing.T) {
 	if record.Selection != nil || record.Starting {
 		t.Fatalf("queued selection: %+v", record)
 	}
-	if _, err := store.MarkStartingWithSelection(record.JobID, protocol.InvocationSelection{Model: "other", Effort: "high"}); !errors.Is(err, ErrInvalid) {
+	if _, err := store.MarkStartingWithSelection(record.JobID, protocol.InvocationSelection{Model: "other", Effort: "high"}, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("mismatched selection: %v", err)
 	}
 	queued, err := store.Get(record.JobID)
@@ -136,7 +136,7 @@ func TestStartingSelectionIsAtomicAndAgreesWithTask(t *testing.T) {
 		t.Fatalf("failed transition changed record: %+v, %v", queued, err)
 	}
 	want := protocol.InvocationSelection{Model: "chosen", Effort: "high"}
-	started, err := store.MarkStartingWithSelection(record.JobID, want)
+	started, err := store.MarkStartingWithSelection(record.JobID, want, "")
 	if err != nil || !started.Starting || started.Selection == nil || *started.Selection != want {
 		t.Fatalf("start: %+v, %v", started, err)
 	}
@@ -144,7 +144,7 @@ func TestStartingSelectionIsAtomicAndAgreesWithTask(t *testing.T) {
 	if err != nil || !dedup || replayed.Selection == nil || *replayed.Selection != want {
 		t.Fatalf("replay: %+v %t %v", replayed, dedup, err)
 	}
-	if _, err := store.MarkStartingWithSelection(record.JobID, want); !errors.Is(err, ErrStarting) {
+	if _, err := store.MarkStartingWithSelection(record.JobID, want, ""); !errors.Is(err, ErrStarting) {
 		t.Fatalf("second transition: %v", err)
 	}
 }

@@ -853,15 +853,20 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 		return
 	}
 	run.claimScope = claimScope
+	run.launchMu.Lock()
 	if run.cancellationRequested() {
+		run.launchMu.Unlock()
 		s.discardManagedCodexHome(record.JobID)
 		return
 	}
 
 	// Persist the execution description in the same transaction as the
-	// starting marker, before a backend process can be spawned.
-	started, err := store.MarkStartingWithSessionDir(record.JobID, selection, codexHome)
+	// starting marker, before a backend process can be spawned. Linearizing
+	// the starting commit and its lineage event under launchMu prevents a
+	// concurrent job.cancel from emitting terminal before started.
+	started, err := store.MarkStartingWithSelection(record.JobID, selection, codexHome)
 	if err != nil {
+		run.launchMu.Unlock()
 		s.discardManagedCodexHome(record.JobID)
 		// A failed or ambiguous starting commit must never license a spawn. Try
 		// to make that failure durable so the job remains visible; markTerminal
@@ -872,6 +877,7 @@ func (s *Server) runJob(parent context.Context, record jobstore.Record, run *act
 	}
 	record = started
 	s.appendLineageEvent(lineageEventStarted, record)
+	run.launchMu.Unlock()
 	s.notifyWaiters()
 	if run.cancellationRequested() {
 		return
