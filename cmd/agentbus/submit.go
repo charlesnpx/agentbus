@@ -37,7 +37,6 @@ const (
 type submitLineageEnv struct {
 	getenv    func(string) string
 	getppid   func() int
-	homeDir   func() (string, error)
 	readFile  func(string) ([]byte, error)
 	parentPID func(int) (int, error)
 }
@@ -46,7 +45,6 @@ func defaultSubmitLineageEnv() submitLineageEnv {
 	return submitLineageEnv{
 		getenv:  os.Getenv,
 		getppid: os.Getppid,
-		homeDir: os.UserHomeDir,
 		readFile: func(path string) ([]byte, error) {
 			return readBoundedFile(path, 64*1024)
 		},
@@ -623,18 +621,10 @@ func resolveSubmitLineage(opts submitOptions, env submitLineageEnv) (string, *pr
 }
 
 func detectClaudeAncestorOrigin(env submitLineageEnv) *protocol.JobOrigin {
-	if env.getppid == nil || env.readFile == nil {
+	if env.getenv == nil || env.getppid == nil || env.readFile == nil {
 		return nil
 	}
-	home := ""
-	if env.getenv != nil {
-		home = strings.TrimSpace(env.getenv("HOME"))
-	}
-	if home == "" && env.homeDir != nil {
-		if resolved, err := env.homeDir(); err == nil {
-			home = strings.TrimSpace(resolved)
-		}
-	}
+	home := strings.TrimSpace(env.getenv("HOME"))
 	if home == "" {
 		return nil
 	}

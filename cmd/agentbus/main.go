@@ -1586,14 +1586,14 @@ func printJobTree(out io.Writer, jobs []agentclient.JobSummaryWire) {
 	if len(jobs) == 0 {
 		return
 	}
-	byID := make(map[string]agentclient.JobSummaryWire, len(jobs))
+	byID := make(map[string]struct{}, len(jobs))
 	for _, job := range jobs {
-		byID[job.JobID] = job
+		byID[job.JobID] = struct{}{}
 	}
 	children := make(map[string][]agentclient.JobSummaryWire)
 	roots := make([]agentclient.JobSummaryWire, 0)
 	for _, job := range jobs {
-		if job.ParentJobID != "" && job.ParentJobID != job.JobID {
+		if job.ParentJobID != "" {
 			if _, exists := byID[job.ParentJobID]; exists {
 				children[job.ParentJobID] = append(children[job.ParentJobID], job)
 				continue
@@ -1606,25 +1606,13 @@ func printJobTree(out io.Writer, jobs []agentclient.JobSummaryWire) {
 		sortJobSummariesAsc(children[parentID])
 	}
 
-	visited := make(map[string]bool, len(jobs))
 	var renderChildren func(parent agentclient.JobSummaryWire, prefix string)
 	renderChildren = func(parent agentclient.JobSummaryWire, prefix string) {
 		kids := children[parent.JobID]
-		unvisited := make([]agentclient.JobSummaryWire, 0, len(kids))
-		for _, child := range kids {
-			if !visited[child.JobID] {
-				unvisited = append(unvisited, child)
-			}
-		}
-		for i, child := range unvisited {
-			if visited[child.JobID] {
-				continue
-			}
-			visited[child.JobID] = true
-			isLast := i == len(unvisited)-1
+		for i, child := range kids {
 			connector := "|-- "
 			childPrefix := prefix + "|   "
-			if isLast {
+			if i == len(kids)-1 {
 				connector = "`-- "
 				childPrefix = prefix + "    "
 			}
@@ -1634,30 +1622,8 @@ func printJobTree(out io.Writer, jobs []agentclient.JobSummaryWire) {
 	}
 
 	for _, root := range roots {
-		if visited[root.JobID] {
-			continue
-		}
-		visited[root.JobID] = true
 		fmt.Fprintln(out, formatJobTreeNode(root, nil))
 		renderChildren(root, "")
-	}
-
-	if len(visited) < len(jobs) {
-		remaining := make([]agentclient.JobSummaryWire, 0, len(jobs)-len(visited))
-		for _, job := range jobs {
-			if !visited[job.JobID] {
-				remaining = append(remaining, job)
-			}
-		}
-		sortJobSummariesAsc(remaining)
-		for _, node := range remaining {
-			if visited[node.JobID] {
-				continue
-			}
-			visited[node.JobID] = true
-			fmt.Fprintln(out, formatJobTreeNode(node, nil))
-			renderChildren(node, "")
-		}
 	}
 }
 

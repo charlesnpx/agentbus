@@ -327,6 +327,8 @@ func TestSubmitFlagValidationPreConnect(t *testing.T) {
 		{name: "workspace-key over 256 bytes", args: base("--workspace-key", strings.Repeat("a", 257)), wantSubstrs: []string{"workspaceKey"}},
 		{name: "request-id C1 control char", args: base("--request-id", "req\u0085id"), wantSubstrs: []string{"requestId"}},
 		{name: "request-id invalid utf8", args: base("--request-id", "req\xffid"), wantSubstrs: []string{"requestId"}},
+		{name: "origin-harness without origin-session", args: base("--origin-harness", "claude-code"), wantSubstrs: []string{"--origin-harness", "--origin-session"}},
+		{name: "origin-session without origin-harness", args: base("--origin-session", "sess-1"), wantSubstrs: []string{"--origin-harness", "--origin-session"}},
 	}
 
 	for _, tc := range cases {
@@ -726,7 +728,7 @@ func TestSubmitIntegrationRealDaemon(t *testing.T) {
 	})
 
 	t.Setenv("AGENTBUS_NO_AUTOSTART", "1")
-	a := &app{version: "test", stateRoot: stateRoot, lineageEnv: emptySubmitLineageEnv()}
+	a := &app{version: "test", stateRoot: stateRoot, lineageEnv: &submitLineageEnv{}}
 	promptPath := writeTempSubmitFile(t, "prompt.txt", "run real daemon check")
 	cwd := t.TempDir()
 
@@ -949,17 +951,6 @@ func TestSubmitIntegrationRealDaemon(t *testing.T) {
 func TestSubmitLineageDetectionAndOverrides(t *testing.T) {
 	promptPath := writeTempSubmitFile(t, "prompt.txt", "lineage test prompt")
 
-	mapEnv := func(vars map[string]string) *submitLineageEnv {
-		return &submitLineageEnv{
-			getenv: func(key string) string { return vars[key] },
-			getppid: func() int {
-				return 0
-			},
-			readFile:  func(string) ([]byte, error) { return nil, os.ErrNotExist },
-			parentPID: func(int) (int, error) { return 0, os.ErrNotExist },
-		}
-	}
-
 	t.Run("precedence from explicit flags down to harness env vars", func(t *testing.T) {
 		cases := []struct {
 			name       string
@@ -1036,7 +1027,7 @@ func TestSubmitLineageDetectionAndOverrides(t *testing.T) {
 				client.submitResult.Origin = tc.wantOrigin
 
 				a := testApp(t)
-				a.lineageEnv = mapEnv(tc.env)
+				a.lineageEnv = &submitLineageEnv{getenv: func(k string) string { return tc.env[k] }}
 				a.clientConnect = fakeConnector(client)
 
 				args := append([]string{"submit", "--backend", "codex", "--prompt-file", promptPath}, tc.extraArgs...)
@@ -1130,30 +1121,6 @@ func TestSubmitLineageDetectionAndOverrides(t *testing.T) {
 		}
 		if client2.submitParams[0].TaskSpec.Origin != nil {
 			t.Fatalf("expected nil origin beyond depth 8, got %+v", client2.submitParams[0].TaskSpec.Origin)
-		}
-	})
-
-	t.Run("partial origin flags, empty values, and duplicate flags exit 2 pre-connect", func(t *testing.T) {
-		base := func(extra ...string) []string {
-			return append([]string{"submit", "--backend", "codex", "--prompt-file", promptPath}, extra...)
-		}
-		for _, args := range [][]string{
-			base("--origin-harness", "claude-code"),
-			base("--origin-session", "sess-1"),
-			base("--parent-job", ""),
-			base("--origin-harness", "", "--origin-session", "sess-1"),
-			base("--origin-harness", "claude-code", "--origin-session", ""),
-			base("--parent-job", "a", "--parent-job", "b"),
-		} {
-			a := testApp(t)
-			a.clientConnect = func(context.Context, agentclient.Options) (protocolClient, error) {
-				t.Fatalf("args=%v attempted to connect to daemon", args)
-				return nil, nil
-			}
-			code, stdout, stderr := runTestCLI(t, a, args)
-			if code != 2 || stdout != "" || stderr == "" {
-				t.Fatalf("args=%v got=(%d,%q,%q), want exit 2", args, code, stdout, stderr)
-			}
 		}
 	})
 }

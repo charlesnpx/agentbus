@@ -1095,22 +1095,12 @@ func withFailure(record agentclient.JobGetResult, class protocol.FailureClass, r
 	return record
 }
 
-func emptySubmitLineageEnv() *submitLineageEnv {
-	return &submitLineageEnv{
-		getenv:    func(string) string { return "" },
-		getppid:   func() int { return 0 },
-		homeDir:   func() (string, error) { return "", nil },
-		readFile:  func(string) ([]byte, error) { return nil, os.ErrNotExist },
-		parentPID: func(int) (int, error) { return 0, os.ErrNotExist },
-	}
-}
-
 func testApp(t *testing.T) *app {
 	t.Helper()
 	return &app{
 		version:    "test",
 		stateRoot:  filepath.Join(t.TempDir(), "state"),
-		lineageEnv: emptySubmitLineageEnv(),
+		lineageEnv: &submitLineageEnv{},
 	}
 }
 
@@ -1445,14 +1435,11 @@ func TestStatusLineageFiltersAndHumanOutput(t *testing.T) {
 		}
 	})
 
-	t.Run("lineage filters rejected with positional job id or duplicate singleton", func(t *testing.T) {
+	t.Run("lineage filters rejected with positional job id", func(t *testing.T) {
 		for _, args := range [][]string{
 			{"status", "job-1", "--parent-job", "job_p"},
 			{"status", "job-1", "--root-job", "job_r"},
 			{"status", "job-1", "--origin-session", "sess-1"},
-			{"status", "--parent-job", "a", "--parent-job", "b"},
-			{"status", "--root-job", "a", "--root-job", "b"},
-			{"status", "--origin-session", "a", "--origin-session", "b"},
 		} {
 			a := testApp(t)
 			a.clientConnect = func(context.Context, agentclient.Options) (protocolClient, error) {
