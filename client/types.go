@@ -11,6 +11,7 @@ type HelloResult = protocol.HelloResult
 
 // TaskSpec is the client-facing alias of protocol.TaskSpec, including its
 // optional RetainSession declaration.
+type JobOrigin = protocol.JobOrigin
 type TaskSpec = protocol.TaskSpec
 type InputMode = protocol.InputMode
 type JobSubmitParams = protocol.JobSubmitParams

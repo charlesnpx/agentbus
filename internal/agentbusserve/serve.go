@@ -61,6 +61,10 @@ func Serve(ctx context.Context, cfg Config) error {
 	if hasReporter {
 		defer reporter.Close()
 	}
+	if err := daemonlaunch.UnsetCallerEnv(); err != nil {
+		reportStartupFailure(reporter, err)
+		return err
+	}
 
 	readinessGuard := &readinessPublicationGuard{}
 	stopReadinessCancel := func() bool { return true }

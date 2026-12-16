@@ -183,6 +183,12 @@ type ContractVerdict struct {
 	Compliant bool `json:"compliant"`
 }
 
+// JobOrigin records caller-supplied provenance for a job.
+type JobOrigin struct {
+	Harness   string `json:"harness"`
+	SessionID string `json:"sessionId"`
+}
+
 // TaskSpec describes a job submitted through protocol v4.
 type TaskSpec struct {
 	Backend string        `json:"backend"`
@@ -200,6 +206,8 @@ type TaskSpec struct {
 	// conversation after it completes, so the backend session home must not be
 	// cleaned up.
 	RetainSession bool               `json:"retainSession,omitempty"`
+	ParentJobID   string             `json:"parentJobId,omitempty"`
+	Origin        *JobOrigin         `json:"origin,omitempty"`
 	Model         *string            `json:"model,omitempty"`
 	Effort        *string            `json:"effort,omitempty"`
 	TimeoutMS     *int64             `json:"timeoutMs,omitempty"`
@@ -294,6 +302,9 @@ type JobSubmitResult struct {
 	Deduplicated bool                      `json:"deduplicated"`
 	Timeout      *engine.TimeoutResolution `json:"timeout,omitempty"`
 	Queue        *QueueProjection          `json:"queue,omitempty"`
+	ParentJobID  string                    `json:"parentJobId,omitempty"`
+	RootJobID    string                    `json:"rootJobId,omitempty"`
+	Origin       *JobOrigin                `json:"origin,omitempty"`
 }
 
 // QueueProjection describes a queued job's current place and occupied limits.
@@ -315,11 +326,14 @@ type JobGetParams struct {
 // omitted or empty filters do not restrict results, while limit and cursor
 // select an optional page.
 type JobListParams struct {
-	WorkspaceKey string            `json:"workspaceKey,omitempty"`
-	Tags         map[string]string `json:"tags,omitempty"`
-	States       []PublicState     `json:"states,omitempty"`
-	Limit        int               `json:"limit,omitempty"`
-	Cursor       string            `json:"cursor,omitempty"`
+	WorkspaceKey    string            `json:"workspaceKey,omitempty"`
+	Tags            map[string]string `json:"tags,omitempty"`
+	States          []PublicState     `json:"states,omitempty"`
+	ParentJobID     string            `json:"parentJobId,omitempty"`
+	RootJobID       string            `json:"rootJobId,omitempty"`
+	OriginSessionID string            `json:"originSessionId,omitempty"`
+	Limit           int               `json:"limit,omitempty"`
+	Cursor          string            `json:"cursor,omitempty"`
 }
 
 // JobListResult is the response to job.list. Truncated and NextCursor are set
@@ -544,6 +558,11 @@ type JobRecordWire struct {
 	Steers             []SteerSummaryWire        `json:"steers"`
 	CancellationReason CancellationReason        `json:"cancellationReason,omitempty"`
 	Queue              *QueueProjection          `json:"queue,omitempty"`
+	ParentJobID        string                    `json:"parentJobId,omitempty"`
+	RootJobID          string                    `json:"rootJobId,omitempty"`
+	Origin             *JobOrigin                `json:"origin,omitempty"`
+	ProviderSessionID  string                    `json:"providerSessionId,omitempty"`
+	ProviderSessionDir string                    `json:"providerSessionDir,omitempty"`
 }
 
 // JobSummaryWire is the compact item returned when job.list lists jobs. It
@@ -582,7 +601,12 @@ type JobSummaryWire struct {
 	LastActivityAt *time.Time `json:"lastActivityAt,omitempty"`
 	// Liveness is present only while this daemon has an active execution.
 	// It is a verdict, never a process identifier or process claim.
-	Liveness Liveness `json:"liveness,omitempty"`
+	Liveness           Liveness   `json:"liveness,omitempty"`
+	ParentJobID        string     `json:"parentJobId,omitempty"`
+	RootJobID          string     `json:"rootJobId,omitempty"`
+	Origin             *JobOrigin `json:"origin,omitempty"`
+	ProviderSessionID  string     `json:"providerSessionId,omitempty"`
+	ProviderSessionDir string     `json:"providerSessionDir,omitempty"`
 }
 
 // InvocationSelection is the immutable selection committed before launch.

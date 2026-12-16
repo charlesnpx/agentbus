@@ -151,6 +151,15 @@ func jobListMatches(record jobstore.Record, spec protocol.TaskSpec, params proto
 	if params.WorkspaceKey != "" && record.WorkspaceKey != params.WorkspaceKey {
 		return false
 	}
+	if params.ParentJobID != "" && record.ParentJobID != params.ParentJobID {
+		return false
+	}
+	if params.RootJobID != "" && effectiveRootJobID(record) != params.RootJobID {
+		return false
+	}
+	if params.OriginSessionID != "" && (record.Origin == nil || record.Origin.SessionID != params.OriginSessionID) {
+		return false
+	}
 	if len(params.Tags) > 0 {
 		var tags map[string]string
 		if spec.Tags != nil {
@@ -164,12 +173,16 @@ func jobListMatches(record jobstore.Record, spec protocol.TaskSpec, params proto
 	}
 	if len(params.States) > 0 {
 		state := projectedState(record)
+		matched := false
 		for _, allowed := range params.States {
 			if state == allowed {
-				return true
+				matched = true
+				break
 			}
 		}
-		return false
+		if !matched {
+			return false
+		}
 	}
 	return true
 }
@@ -258,6 +271,7 @@ func (s *Server) handleJobCancel(raw json.RawMessage) requestOutcome {
 		}
 		return jobStoreUnavailable("persist cancellation", err)
 	}
+	s.appendLineageEvent(lineageEventTerminal, terminal)
 	if home := s.takeManagedCodexHome(record.JobID); home != nil {
 		_, homeDiagnostics := finalizeManagedCodexHome(home, terminal, terminal.Cleanup, nil)
 		for _, diagnostic := range homeDiagnostics {
@@ -326,6 +340,7 @@ func (s *Server) cancelQueuedJob(store *jobstore.Store, record jobstore.Record) 
 
 	s.dispatchQueuedLocked()
 	s.executionMu.Unlock()
+	s.appendLineageEvent(lineageEventTerminal, terminal)
 	s.notifyWaiters()
 	return requestOutcome{result: protocol.JobCancelResult{JobID: terminal.JobID, State: projectedState(terminal)}}, true
 }
@@ -423,6 +438,11 @@ func (s *Server) jobRecordWire(record jobstore.Record) (protocol.JobRecordWire, 
 		SessionDiscardedAt: root.SessionDiscardedAt,
 		Steers:             steers,
 		CancellationReason: record.CancellationReason,
+		ParentJobID:        record.ParentJobID,
+		RootJobID:          effectiveRootJobID(record),
+		Origin:             cloneJobOrigin(record.Origin),
+		ProviderSessionID:  projectedProviderSessionID(record),
+		ProviderSessionDir: record.ProviderSessionDir,
 	}
 	if record.State == protocol.PublicStateQueued && !record.Starting {
 		wire.Queue = s.queueProjection(record.JobID, record.Backend)
@@ -447,18 +467,23 @@ func (s *Server) jobSummaryWireFromSpec(record jobstore.Record, spec protocol.Ta
 	}
 	modelReported, effortReported := s.projectedSelection(record)
 	wire := protocol.JobSummaryWire{
-		JobID:          record.JobID,
-		Backend:        record.Backend,
-		State:          projectedState(record),
-		Tags:           tags,
-		Cleanup:        record.Cleanup,
-		CreatedAt:      record.CreatedAt,
-		QueuedAt:       record.CreatedAt,
-		UpdatedAt:      record.UpdatedAt,
-		ModelReported:  modelReported,
-		EffortReported: effortReported,
-		FailureClass:   projectFailureClass(record),
-		Contract:       projectContractVerdict(record, spec),
+		JobID:              record.JobID,
+		Backend:            record.Backend,
+		State:              projectedState(record),
+		Tags:               tags,
+		Cleanup:            record.Cleanup,
+		CreatedAt:          record.CreatedAt,
+		QueuedAt:           record.CreatedAt,
+		UpdatedAt:          record.UpdatedAt,
+		ModelReported:      modelReported,
+		EffortReported:     effortReported,
+		FailureClass:       projectFailureClass(record),
+		Contract:           projectContractVerdict(record, spec),
+		ParentJobID:        record.ParentJobID,
+		RootJobID:          effectiveRootJobID(record),
+		Origin:             cloneJobOrigin(record.Origin),
+		ProviderSessionID:  projectedProviderSessionID(record),
+		ProviderSessionDir: record.ProviderSessionDir,
 	}
 	if record.State.IsTerminal() {
 		return wire
@@ -762,9 +787,12 @@ func (s *Server) reconcileRecoveredJobs(store *jobstore.Store) error {
 			}
 			continue
 		}
-		_, err = store.MarkTerminal(record.JobID, terminal)
+		persisted, err := store.MarkTerminal(record.JobID, terminal)
 		if err != nil && !errors.Is(err, jobstore.ErrTerminal) {
 			return fmt.Errorf("reconcile recovered job %s: %w", record.JobID, err)
+		}
+		if err == nil {
+			s.appendLineageEvent(lineageEventTerminal, persisted)
 		}
 	}
 	return nil

@@ -718,11 +718,56 @@ func canonicalMissingPath(abs string) (string, error) {
 	}
 }
 
+var isolatedCallerEnvVars = []string{
+	"CLAUDE_CODE_SESSION_ID",
+	"CODEX_THREAD_ID",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	"ANTIGRAVITY_TRAJECTORY_ID",
+	"AGENTBUS_JOB_ID",
+	"AGENTBUS_PARENT_JOB_ID",
+	"AGENTBUS_ORIGIN_HARNESS",
+	"AGENTBUS_ORIGIN_SESSION_ID",
+}
+
+// StripCallerEnv returns a copy of env with caller harness and job lineage
+// variables removed so a spawned daemon does not inherit ambient session state.
+func StripCallerEnv(env []string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if isIsolatedCallerEnvVar(name) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+// UnsetCallerEnv removes caller harness and job lineage variables from the
+// current process environment.
+func UnsetCallerEnv() error {
+	var err error
+	for _, name := range isolatedCallerEnvVars {
+		err = errors.Join(err, os.Unsetenv(name))
+	}
+	return err
+}
+
+func isIsolatedCallerEnvVar(name string) bool {
+	for _, stripped := range isolatedCallerEnvVars {
+		if name == stripped {
+			return true
+		}
+	}
+	return false
+}
+
 func launchEnv(base []string, root string, ctx context.Context) []string {
 	if base == nil {
 		base = os.Environ()
 	}
-	env := append([]string(nil), base...)
+	env := StripCallerEnv(base)
 	env = upsertEnv(env, "AGENTBUS_STATE_ROOT="+root)
 	env = upsertEnv(env, ReadyFDEnv+"="+strconv.Itoa(readinessFDChildNumber))
 	if deadline, ok := ctx.Deadline(); ok {
