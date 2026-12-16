@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -114,6 +115,9 @@ func TestSubmitAndTaskHelp(t *testing.T) {
 				"--schema-file",
 				"--request-id",
 				"--retain-session",
+				"--parent-job",
+				"--origin-harness",
+				"--origin-session",
 				"host access",
 				"work instruction",
 				"90%",
@@ -323,6 +327,8 @@ func TestSubmitFlagValidationPreConnect(t *testing.T) {
 		{name: "workspace-key over 256 bytes", args: base("--workspace-key", strings.Repeat("a", 257)), wantSubstrs: []string{"workspaceKey"}},
 		{name: "request-id C1 control char", args: base("--request-id", "req\u0085id"), wantSubstrs: []string{"requestId"}},
 		{name: "request-id invalid utf8", args: base("--request-id", "req\xffid"), wantSubstrs: []string{"requestId"}},
+		{name: "origin-harness without origin-session", args: base("--origin-harness", "claude-code"), wantSubstrs: []string{"--origin-harness", "--origin-session"}},
+		{name: "origin-session without origin-harness", args: base("--origin-session", "sess-1"), wantSubstrs: []string{"--origin-harness", "--origin-session"}},
 	}
 
 	for _, tc := range cases {
@@ -722,7 +728,7 @@ func TestSubmitIntegrationRealDaemon(t *testing.T) {
 	})
 
 	t.Setenv("AGENTBUS_NO_AUTOSTART", "1")
-	a := &app{version: "test", stateRoot: stateRoot}
+	a := &app{version: "test", stateRoot: stateRoot, lineageEnv: &submitLineageEnv{}}
 	promptPath := writeTempSubmitFile(t, "prompt.txt", "run real daemon check")
 	cwd := t.TempDir()
 
@@ -785,6 +791,336 @@ func TestSubmitIntegrationRealDaemon(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "requestId=req-missing-resume") || !strings.Contains(stderr, "relatedJobId=job_doesnotexist") || !strings.Contains(stderr, "invalid_task_spec") {
 			t.Fatalf("missing resume stderr=%q, want requestId, relatedJobId, and invalid_task_spec", stderr)
+		}
+	})
+
+	t.Run("nested lineage via env, status filters and tree, and lineage.jsonl", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		for _, key := range []string{
+			"AGENTBUS_JOB_ID",
+			"AGENTBUS_PARENT_JOB_ID",
+			"AGENTBUS_ORIGIN_HARNESS",
+			"AGENTBUS_ORIGIN_SESSION_ID",
+			"CLAUDE_CODE_SESSION_ID",
+			"CODEX_THREAD_ID",
+			"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+			"ANTIGRAVITY_CONVERSATION_ID",
+		} {
+			t.Setenv(key, "")
+		}
+
+		// Use default lineage detection against the real daemon.
+		liveApp := &app{version: "test", stateRoot: stateRoot}
+		t.Setenv("CLAUDE_CODE_SESSION_ID", "sess-live-1")
+
+		topCode, topOut, topErr := runTestCLI(t, liveApp, []string{
+			"submit",
+			"--backend", "codex",
+			"--prompt-file", promptPath,
+			"--cwd", cwd,
+			"--request-id", "req-lineage-top",
+		})
+		if topCode != 0 || topErr != "" {
+			t.Fatalf("top submit=(%d,%q,%q)", topCode, topOut, topErr)
+		}
+		var topReceipt submitReceipt
+		decodeJSON(t, topOut, &topReceipt)
+		if topReceipt.JobID == "" || topReceipt.ParentJobID != "" || topReceipt.RootJobID != topReceipt.JobID ||
+			topReceipt.Origin == nil || topReceipt.Origin.Harness != "claude-code" || topReceipt.Origin.SessionID != "sess-live-1" {
+			t.Fatalf("top receipt=%+v", topReceipt)
+		}
+
+		resCode, _, resErr := runTestCLI(t, liveApp, []string{"result", topReceipt.JobID, "--wait", "--wait-timeout", "5s"})
+		if resCode != 0 || resErr != "" {
+			t.Fatalf("top result=(%d,%q)", resCode, resErr)
+		}
+
+		// Nested child inherits parentJobId and origin from AGENTBUS_* env vars.
+		t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+		t.Setenv("AGENTBUS_JOB_ID", topReceipt.JobID)
+		t.Setenv("AGENTBUS_ORIGIN_HARNESS", "claude-code")
+		t.Setenv("AGENTBUS_ORIGIN_SESSION_ID", "sess-live-1")
+
+		childCode, childOut, childErr := runTestCLI(t, liveApp, []string{
+			"submit",
+			"--backend", "codex",
+			"--prompt-file", promptPath,
+			"--cwd", cwd,
+			"--request-id", "req-lineage-child",
+		})
+		if childCode != 0 || childErr != "" {
+			t.Fatalf("child submit=(%d,%q,%q)", childCode, childOut, childErr)
+		}
+		var childReceipt submitReceipt
+		decodeJSON(t, childOut, &childReceipt)
+		if childReceipt.JobID == "" || childReceipt.ParentJobID != topReceipt.JobID || childReceipt.RootJobID != topReceipt.JobID ||
+			childReceipt.Origin == nil || childReceipt.Origin.Harness != "claude-code" || childReceipt.Origin.SessionID != "sess-live-1" {
+			t.Fatalf("child receipt=%+v", childReceipt)
+		}
+
+		resCode, _, resErr = runTestCLI(t, liveApp, []string{"result", childReceipt.JobID, "--wait", "--wait-timeout", "5s"})
+		if resCode != 0 || resErr != "" {
+			t.Fatalf("child result=(%d,%q)", resCode, resErr)
+		}
+
+		// Query by --root-job and --origin-session.
+		rootCode, rootOut, rootErr := runTestCLI(t, liveApp, []string{"status", "--root-job", topReceipt.JobID, "--json"})
+		if rootCode != 0 || rootErr != "" {
+			t.Fatalf("status --root-job=(%d,%q,%q)", rootCode, rootOut, rootErr)
+		}
+		var byRoot agentclient.JobListResult
+		decodeJSON(t, rootOut, &byRoot)
+		if len(byRoot.Jobs) != 2 {
+			t.Fatalf("status --root-job returned %d jobs, want 2: %+v", len(byRoot.Jobs), byRoot.Jobs)
+		}
+
+		origCode, origOut, origErr := runTestCLI(t, liveApp, []string{"status", "--origin-session", "sess-live-1", "--json"})
+		if origCode != 0 || origErr != "" {
+			t.Fatalf("status --origin-session=(%d,%q,%q)", origCode, origOut, origErr)
+		}
+		var byOrigin agentclient.JobListResult
+		decodeJSON(t, origOut, &byOrigin)
+		if len(byOrigin.Jobs) != 2 {
+			t.Fatalf("status --origin-session returned %d jobs, want 2: %+v", len(byOrigin.Jobs), byOrigin.Jobs)
+		}
+
+		// Render tree from child job ID.
+		treeCode, treeOut, treeErr := runTestCLI(t, liveApp, []string{"status", childReceipt.JobID, "--tree"})
+		if treeCode != 0 || treeErr != "" {
+			t.Fatalf("status <child> --tree=(%d,%q,%q)", treeCode, treeOut, treeErr)
+		}
+		wantTree := fmt.Sprintf("%s backend=codex state=completed origin=claude-code:sess-live-1\n`-- %s backend=codex state=completed\n", topReceipt.JobID, childReceipt.JobID)
+		if treeOut != wantTree {
+			t.Fatalf("tree output:\n%s\nwant:\n%s", treeOut, wantTree)
+		}
+
+		// Verify <stateRoot>/lineage.jsonl entries for both jobs.
+		lineagePath := filepath.Join(stateRoot, "lineage.jsonl")
+		info, err := os.Stat(lineagePath)
+		if err != nil {
+			t.Fatalf("stat lineage.jsonl: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("lineage.jsonl mode=%o, want 0600", info.Mode().Perm())
+		}
+		rawLineage, err := os.ReadFile(lineagePath)
+		if err != nil {
+			t.Fatalf("read lineage.jsonl: %v", err)
+		}
+		type lineageEntry struct {
+			Event             string              `json:"event"`
+			JobID             string              `json:"jobId"`
+			ParentJobID       string              `json:"parentJobId"`
+			RootJobID         string              `json:"rootJobId"`
+			Origin            *protocol.JobOrigin `json:"origin"`
+			ProviderSessionID string              `json:"providerSessionId"`
+		}
+		seen := make(map[string]map[string]lineageEntry)
+		for _, line := range strings.Split(strings.TrimSpace(string(rawLineage)), "\n") {
+			if line == "" {
+				continue
+			}
+			var entry lineageEntry
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatalf("decode lineage.jsonl line %q: %v", line, err)
+			}
+			if seen[entry.JobID] == nil {
+				seen[entry.JobID] = make(map[string]lineageEntry)
+			}
+			seen[entry.JobID][entry.Event] = entry
+		}
+		for _, jobID := range []string{topReceipt.JobID, childReceipt.JobID} {
+			events := seen[jobID]
+			if _, ok := events["started"]; !ok {
+				t.Fatalf("lineage.jsonl missing started event for %s:\n%s", jobID, string(rawLineage))
+			}
+			term, ok := events["terminal"]
+			if !ok {
+				t.Fatalf("lineage.jsonl missing terminal event for %s:\n%s", jobID, string(rawLineage))
+			}
+			if term.RootJobID != topReceipt.JobID || term.Origin == nil || term.Origin.Harness != "claude-code" || term.Origin.SessionID != "sess-live-1" {
+				t.Fatalf("terminal lineage entry for %s = %+v", jobID, term)
+			}
+		}
+		if seen[childReceipt.JobID]["terminal"].ParentJobID != topReceipt.JobID {
+			t.Fatalf("child terminal lineage parentJobId=%q, want %q", seen[childReceipt.JobID]["terminal"].ParentJobID, topReceipt.JobID)
+		}
+	})
+}
+
+func TestSubmitLineageDetectionAndOverrides(t *testing.T) {
+	promptPath := writeTempSubmitFile(t, "prompt.txt", "lineage test prompt")
+
+	t.Run("precedence from explicit flags down to harness env vars", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			extraArgs  []string
+			env        map[string]string
+			wantParent string
+			wantOrigin *protocol.JobOrigin
+		}{
+			{
+				name:      "explicit flags override AGENTBUS_* and harness env",
+				extraArgs: []string{"--parent-job", "job_flag", "--origin-harness", "custom", "--origin-session", "flag-sess"},
+				env: map[string]string{
+					"AGENTBUS_JOB_ID":            "job_env",
+					"AGENTBUS_ORIGIN_HARNESS":    "codex",
+					"AGENTBUS_ORIGIN_SESSION_ID": "env-sess",
+					"CLAUDE_CODE_SESSION_ID":     "claude-sess",
+				},
+				wantParent: "job_flag",
+				wantOrigin: &protocol.JobOrigin{Harness: "custom", SessionID: "flag-sess"},
+			},
+			{
+				name: "AGENTBUS_JOB_ID and AGENTBUS_ORIGIN_* override harness env",
+				env: map[string]string{
+					"AGENTBUS_JOB_ID":                  "  job_env_parent  ",
+					"AGENTBUS_ORIGIN_HARNESS":          "agy",
+					"AGENTBUS_ORIGIN_SESSION_ID":       "agy-inherited",
+					"CLAUDE_CODE_SESSION_ID":           "claude-sess",
+					"CODEX_THREAD_ID":                  "codex-thr",
+					"ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root",
+				},
+				wantParent: "job_env_parent",
+				wantOrigin: &protocol.JobOrigin{Harness: "agy", SessionID: "agy-inherited"},
+			},
+			{
+				name: "CLAUDE_CODE_SESSION_ID beats CODEX and ANTIGRAVITY",
+				env: map[string]string{
+					"CLAUDE_CODE_SESSION_ID":           "claude-1",
+					"CODEX_THREAD_ID":                  "codex-1",
+					"ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root-1",
+				},
+				wantOrigin: &protocol.JobOrigin{Harness: "claude-code", SessionID: "claude-1"},
+			},
+			{
+				name: "CODEX_THREAD_ID beats ANTIGRAVITY",
+				env: map[string]string{
+					"CODEX_THREAD_ID":                  "codex-1",
+					"ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root-1",
+					"ANTIGRAVITY_CONVERSATION_ID":      "agy-conv-1",
+				},
+				wantOrigin: &protocol.JobOrigin{Harness: "codex", SessionID: "codex-1"},
+			},
+			{
+				name: "ANTIGRAVITY_ROOT_CONVERSATION_ID beats ANTIGRAVITY_CONVERSATION_ID",
+				env: map[string]string{
+					"ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root-1",
+					"ANTIGRAVITY_CONVERSATION_ID":      "agy-conv-1",
+				},
+				wantOrigin: &protocol.JobOrigin{Harness: "agy", SessionID: "agy-root-1"},
+			},
+			{
+				name: "ANTIGRAVITY_CONVERSATION_ID fallback",
+				env: map[string]string{
+					"ANTIGRAVITY_CONVERSATION_ID": "agy-conv-1",
+				},
+				wantOrigin: &protocol.JobOrigin{Harness: "agy", SessionID: "agy-conv-1"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client := newFakeSubmitClient()
+				client.submitResult.ParentJobID = tc.wantParent
+				client.submitResult.RootJobID = "job_root_echo"
+				client.submitResult.Origin = tc.wantOrigin
+
+				a := testApp(t)
+				a.lineageEnv = &submitLineageEnv{getenv: func(k string) string { return tc.env[k] }}
+				a.clientConnect = fakeConnector(client)
+
+				args := append([]string{"submit", "--backend", "codex", "--prompt-file", promptPath}, tc.extraArgs...)
+				code, stdout, stderr := runTestCLI(t, a, args)
+				if code != 0 || stderr != "" {
+					t.Fatalf("submit=(%d,%q,%q)", code, stdout, stderr)
+				}
+				spec := client.submitParams[0].TaskSpec
+				if spec.ParentJobID != tc.wantParent {
+					t.Fatalf("TaskSpec.ParentJobID=%q, want %q", spec.ParentJobID, tc.wantParent)
+				}
+				if tc.wantOrigin == nil {
+					if spec.Origin != nil {
+						t.Fatalf("TaskSpec.Origin=%+v, want nil", spec.Origin)
+					}
+				} else if spec.Origin == nil || *spec.Origin != *tc.wantOrigin {
+					t.Fatalf("TaskSpec.Origin=%+v, want %+v", spec.Origin, tc.wantOrigin)
+				}
+
+				var receipt submitReceipt
+				decodeJSON(t, stdout, &receipt)
+				if receipt.ParentJobID != tc.wantParent || receipt.RootJobID != "job_root_echo" ||
+					(tc.wantOrigin != nil && (receipt.Origin == nil || *receipt.Origin != *tc.wantOrigin)) {
+					t.Fatalf("receipt=%+v", receipt)
+				}
+			})
+		}
+	})
+
+	t.Run("claude ancestor session file fallback respects malformed files and depth 8 bound", func(t *testing.T) {
+		parents := map[int]int{
+			100: 99,
+			99:  98,
+			98:  97,
+			97:  96,
+			96:  95,
+			95:  94,
+			94:  93,
+			93:  92, // depth 8 (9th node), beyond max depth 8
+		}
+		files := map[string][]byte{
+			"/fakehome/.claude/sessions/100.json": []byte(`not-json`),
+			"/fakehome/.claude/sessions/99.json":  []byte(`["array"]`),
+			"/fakehome/.claude/sessions/98.json":  []byte(`{"sessionId": 123}`),
+			"/fakehome/.claude/sessions/97.json":  []byte(`{"sessionId": "   "}`),
+			"/fakehome/.claude/sessions/96.json":  []byte(`{"sessionId": "claude-ancestor-5"}`),
+		}
+		env := &submitLineageEnv{
+			getenv: func(k string) string {
+				if k == "HOME" {
+					return "/fakehome"
+				}
+				return ""
+			},
+			getppid: func() int { return 100 },
+			readFile: func(path string) ([]byte, error) {
+				if data, ok := files[path]; ok {
+					return data, nil
+				}
+				return nil, os.ErrNotExist
+			},
+			parentPID: func(pid int) (int, error) {
+				if next, ok := parents[pid]; ok {
+					return next, nil
+				}
+				return 1, nil
+			},
+		}
+
+		client := newFakeSubmitClient()
+		a := testApp(t)
+		a.lineageEnv = env
+		a.clientConnect = fakeConnector(client)
+		code, _, stderr := runTestCLI(t, a, []string{"submit", "--backend", "codex", "--prompt-file", promptPath})
+		if code != 0 || stderr != "" {
+			t.Fatalf("claude ancestor submit=(%d,%q)", code, stderr)
+		}
+		got := client.submitParams[0].TaskSpec.Origin
+		if got == nil || got.Harness != "claude-code" || got.SessionID != "claude-ancestor-5" {
+			t.Fatalf("ancestor origin=%+v, want claude-code:claude-ancestor-5", got)
+		}
+
+		// Move valid session beyond depth 8 (at pid 92, which is depth 8 / 9th PID) -> must not be detected.
+		delete(files, "/fakehome/.claude/sessions/96.json")
+		files["/fakehome/.claude/sessions/92.json"] = []byte(`{"sessionId": "too-deep"}`)
+		client2 := newFakeSubmitClient()
+		a.clientConnect = fakeConnector(client2)
+		code, _, stderr = runTestCLI(t, a, []string{"submit", "--backend", "codex", "--prompt-file", promptPath})
+		if code != 0 || stderr != "" {
+			t.Fatalf("deep ancestor submit=(%d,%q)", code, stderr)
+		}
+		if client2.submitParams[0].TaskSpec.Origin != nil {
+			t.Fatalf("expected nil origin beyond depth 8, got %+v", client2.submitParams[0].TaskSpec.Origin)
 		}
 	})
 }

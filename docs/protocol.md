@@ -12,7 +12,7 @@ The wire surface has eleven methods:
 | backend.inspect | Inspect configured backend executables and daemon defaults. |
 | job.submit | Create or replay an identified job. |
 | job.get | Read one identified job. |
-| job.list | List compact job summaries with optional workspace, tag, and state filters. |
+| job.list | List compact job summaries with optional workspace, tag, state, and lineage filters. |
 | job.wait | Block until a matching job event occurs or the wait timeout elapses. |
 | job.transcript | Return a stateless digest and selected captured items for one job. |
 | job.cancel | Request cancellation of one job. |
@@ -166,6 +166,8 @@ execution slot, not when the job is submitted.
     "prompt": "Review the change and report findings.",
     "inputMode": "fixed",
     "retainSession": true,
+    "parentJobId": "parent-job-id",
+    "origin": {"harness": "claude-code", "sessionId": "session-id"},
     "model": "provider-model-id",
     "effort": "high",
     "outputSchema": {},
@@ -181,10 +183,18 @@ Intent is `inspect` or `edit`. Both use the same host execution policy;
 but is not a filesystem, network, credential, or tool-permission boundary.
 Ordinary build/test artifacts, caches, temporary files, and local services are
 allowed. Optional fields are `inputMode` (`fixed` or
-`steerable`), `resumeJobId`, `retainSession`, `model`, `effort`, `timeoutMs`,
+`steerable`), `resumeJobId`, `retainSession`, `parentJobId`, `origin`
+(`{"harness":"...","sessionId":"..."}`), `model`, `effort`, `timeoutMs`,
 `outputSchema`, and string-valued `tags`. Explicit null and unknown fields are
-invalid. Model and effort must be nonempty valid UTF-8 without control
-characters. Cursor model values must be exact provider-advertised ACP model IDs.
+invalid. `parentJobId`, when supplied, must name an existing job; the daemon
+sets `rootJobId` to the parent's `rootJobId` (or the job's own `jobId` for
+top-level jobs) and inherits `origin` from the parent when `origin` is omitted.
+`origin.harness` must be non-empty valid UTF-8 of at most 256 bytes without
+whitespace or control characters; `origin.sessionId` must be non-empty valid
+UTF-8 of at most 256 bytes without control characters. Both `parentJobId` and
+`origin` participate in canonical identified-replay hashing. Model and effort
+must be nonempty valid UTF-8 without control characters. Cursor model values
+must be exact provider-advertised ACP model IDs.
 
 Omitted `inputMode` means fixed. `timeoutMs` defaults to 7,200,000 ms, zero
 means unlimited, and positive values cannot exceed 14,400,000 ms. The deadline
@@ -230,13 +240,22 @@ The result always includes the resolved timeout:
     "backendLimit": 2,
     "running": 4,
     "limit": 4
+  },
+  "parentJobId": "parent-job-id",
+  "rootJobId": "root-job-id",
+  "origin": {
+    "harness": "claude-code",
+    "sessionId": "session-id"
   }
 }
 ~~~
 
 timeout.effective is milliseconds. timeout.source is client when timeoutMs was
 provided, otherwise daemon_default. timeout.requested is omitted when the
-daemon default is used. `queue` appears only when the returned job is still in
+daemon default is used. `parentJobId`, `rootJobId`, and `origin` are optional
+additive lineage fields returned when present (`rootJobId` is the job's own
+`jobId` for top-level jobs, or its lineage root when `parentJobId` is set).
+`queue` appears only when the returned job is still in
 the daemon's in-memory queue. It may appear on a deduplicated receipt if that
 job is still queued; it is omitted if the job has started or is no longer in
 this daemon's queue.
@@ -256,6 +275,9 @@ All job.list parameters are optional:
   "workspaceKey": "string",
   "tags": {"key": "value"},
   "states": ["queued", "running"],
+  "parentJobId": "parent-job-id",
+  "rootJobId": "root-job-id",
+  "originSessionId": "session-id",
   "limit": 50,
   "cursor": "opaque-next-page-token"
 }
@@ -265,8 +287,10 @@ An empty workspaceKey applies no workspace filter and returns matching jobs from
 every workspace. The server never invents a default workspace. tags is a map:
 a job matches only when it has every requested key with its requested value.
 states contains public states; a job matches when its public state is one of
-them. Empty or omitted tags and states do not filter. All supplied filter
-dimensions combine with AND.
+them. `parentJobId` filters by direct parent job ID, `rootJobId` filters by
+effective lineage root job ID, and `originSessionId` filters by
+`origin.sessionId`. Empty or omitted filters do not restrict results. All
+supplied filter dimensions combine with AND.
 
 The result contains compact summaries:
 
@@ -290,7 +314,12 @@ The result contains compact summaries:
       "itemCount": 12,
       "lastItemAt": "2026-08-20T12:00:01Z",
       "lastActivityAt": "2026-08-20T12:00:02Z",
-      "liveness": "alive"
+      "liveness": "alive",
+      "parentJobId": "parent-job-id",
+      "rootJobId": "root-job-id",
+      "origin": {"harness": "claude-code", "sessionId": "session-id"},
+      "providerSessionId": "provider-session-id",
+      "providerSessionDir": "/state/sessions/codex/root-job-id"
     }
   ]
 }
@@ -299,7 +328,8 @@ The result contains compact summaries:
 Each summary always contains jobId, backend, state, cleanup, createdAt,
 queuedAt, and updatedAt. queuedAt is the time the job entered the queue;
 startedAt on job.get shows when the durable running transition was recorded.
-tags, modelReported, effortReported, failureClass, and contract appear when
+tags, modelReported, effortReported, failureClass, contract, parentJobId,
+rootJobId, origin, providerSessionId, and providerSessionDir appear when
 applicable. modelReported is the latest model the backend reported;
 effortReported is included when the backend reports effort. Neither is filled
 from the task request. tags is the submitted tag map, allowing a caller to see
@@ -652,7 +682,12 @@ invalid_task_spec parameter error rather than a list request.
     "stdoutTruncated": false,
     "stderr": "string",
     "stderrTruncated": false
-  }
+  },
+  "parentJobId": "parent-job-id",
+  "rootJobId": "root-job-id",
+  "origin": {"harness": "claude-code", "sessionId": "session-id"},
+  "providerSessionId": "provider-session-id",
+  "providerSessionDir": "/state/sessions/codex/root-job-id"
 }
 ~~~
 
@@ -684,11 +719,16 @@ group in its original scope without sending any signal and updates `cleanup` to
 
 startedAt, finishedAt, deadline, remainingMs, tags, result, contract, failure,
 cancellationReason, logPaths, modelRequested, effortRequested, modelReported,
-and effortReported appear only when they apply. resumable is a derived
+effortReported, parentJobId, rootJobId, origin, providerSessionId, and
+providerSessionDir appear only when they apply. `providerSessionId` exposes
+the recorded provider session identifier and `providerSessionDir` exposes the
+owned session directory path (for example the Codex conversation home) when
+present. resumable is a derived
 projection of the same session and retention rules used when validating resume
 submissions. Its `eligible` value describes local admission only; it is not a
-promise that the provider will accept the resume. Eligibility requires a
-recorded backend session ID, which is not exposed on the job record. The
+promise that the provider will accept the resume. Resume eligibility still
+requires a recorded provider session ID and remains governed by `resumable` and
+`retainSession`. The
 human-readable `reason` explains which retention rule applied; clients should
 not depend on its exact wording. deadline and remainingMs are present for a
 running job with a finite effective timeout. The deadline is measured from

@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -26,11 +27,30 @@ import (
 )
 
 const (
-	submitWorkspaceKeyPrefix = "agentbus-v1-"
-	submitRequestIDPrefix    = "agentbus-"
-	submitMaxFrameBytes      = 4 * 1024 * 1024
-	submitFrameHeadroomBytes = 64
+	submitWorkspaceKeyPrefix  = "agentbus-v1-"
+	submitRequestIDPrefix     = "agentbus-"
+	submitMaxFrameBytes       = 4 * 1024 * 1024
+	submitFrameHeadroomBytes  = 64
+	submitMaxAncestorPIDDepth = 8
 )
+
+type submitLineageEnv struct {
+	getenv    func(string) string
+	getppid   func() int
+	readFile  func(string) ([]byte, error)
+	parentPID func(int) (int, error)
+}
+
+func defaultSubmitLineageEnv() submitLineageEnv {
+	return submitLineageEnv{
+		getenv:  os.Getenv,
+		getppid: os.Getppid,
+		readFile: func(path string) ([]byte, error) {
+			return readBoundedFile(path, 64*1024)
+		},
+		parentPID: lookupParentPID,
+	}
+}
 
 type submittingProtocolClient interface {
 	JobSubmit(context.Context, agentclient.JobSubmitParams) (agentclient.JobSubmitResult, error)
@@ -55,6 +75,9 @@ type submitOptions struct {
 	RequestID     string
 	ResumeJobID   string
 	RetainSession bool
+	ParentJobID   string
+	OriginHarness string
+	OriginSession string
 	Tags          map[string]string
 }
 
@@ -71,6 +94,9 @@ type submitReceipt struct {
 	EffortRequested string                    `json:"effortRequested,omitempty"`
 	Timeout         *submitReceiptTimeout     `json:"timeout"`
 	Queue           *protocol.QueueProjection `json:"queue,omitempty"`
+	ParentJobID     string                    `json:"parentJobId,omitempty"`
+	RootJobID       string                    `json:"rootJobId,omitempty"`
+	Origin          *protocol.JobOrigin       `json:"origin,omitempty"`
 }
 
 type submitReceiptTimeout struct {
@@ -79,7 +105,7 @@ type submitReceiptTimeout struct {
 }
 
 func printSubmitHelp(out io.Writer) {
-	fmt.Fprint(out, `Usage: agentbus submit --backend <name> --prompt-file <path|-> [--cwd <abs-path>] [--workspace-key <key>] [--intent inspect|edit] [--no-steer] [--model <id>] [--effort <level>] [--timeout <duration>] [--schema-file <path>] [--request-id <id>] [--resume <job-id>] [--retain-session] [--tag <key=value>]... [--json]
+	fmt.Fprint(out, `Usage: agentbus submit --backend <name> --prompt-file <path|-> [--cwd <abs-path>] [--workspace-key <key>] [--intent inspect|edit] [--no-steer] [--model <id>] [--effort <level>] [--timeout <duration>] [--schema-file <path>] [--request-id <id>] [--resume <job-id>] [--retain-session] [--parent-job <job-id>] [--origin-harness <name>] [--origin-session <id>] [--tag <key=value>]... [--json]
 
 Flags:
   --backend <name>          backend name (required)
@@ -95,6 +121,9 @@ Flags:
   --request-id <id>         caller-owned request identity for idempotent replay
   --resume <job-id>         resume a prior job; creates a new job with a fresh deadline
   --retain-session          request session retention; dispose with agentbus session discard <job-id>
+  --parent-job <job-id>     explicit parent job ID override (default: $AGENTBUS_JOB_ID)
+  --origin-harness <name>   explicit origin harness override (requires --origin-session)
+  --origin-session <id>     explicit origin session ID override (requires --origin-harness)
   --tag <key=value>         task tag in key=value form (repeatable)
   --json                    no-op; submit always writes one JSON receipt line to stdout
 
@@ -104,6 +133,10 @@ Operational notices:
   artifacts, caches, temporary files, and local services are allowed.
   Finite tasks may receive one best-effort Agentbus deadline notice at 90% of
   execution time, even with fixed input (--no-steer).
+  Lineage is captured automatically when flags are omitted: parent job from
+  AGENTBUS_JOB_ID, and origin from AGENTBUS_ORIGIN_HARNESS/AGENTBUS_ORIGIN_SESSION_ID,
+  calling harness environment (Claude Code, Codex, Antigravity), or Claude Code
+  ancestor session files under $HOME/.claude/sessions/<pid>.json.
 `)
 }
 
@@ -125,6 +158,8 @@ func (a *app) runSubmit(ctx context.Context, args []string, stdin io.Reader, out
 		return submitCommandError(errOut, opts.RequestID, err)
 	}
 
+	parentJobID, origin := resolveSubmitLineage(opts, a.effectiveLineageEnv())
+
 	params := agentclient.JobSubmitParams{
 		WorkspaceKey: opts.WorkspaceKey,
 		RequestID:    opts.RequestID,
@@ -135,6 +170,8 @@ func (a *app) runSubmit(ctx context.Context, args []string, stdin io.Reader, out
 			InputMode:     opts.InputMode,
 			ResumeJobID:   opts.ResumeJobID,
 			RetainSession: opts.RetainSession,
+			ParentJobID:   parentJobID,
+			Origin:        origin,
 			Model:         optionalSubmitString(opts.Model),
 			Effort:        optionalSubmitString(opts.Effort),
 			Prompt:        prompt,
@@ -212,6 +249,9 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 	fs.StringVar(&opts.RequestID, "request-id", "", "caller-owned request identity")
 	fs.StringVar(&opts.ResumeJobID, "resume", "", "resume a prior job")
 	fs.BoolVar(&opts.RetainSession, "retain-session", false, "request session retention")
+	fs.StringVar(&opts.ParentJobID, "parent-job", "", "explicit parent job ID override")
+	fs.StringVar(&opts.OriginHarness, "origin-harness", "", "explicit origin harness override")
+	fs.StringVar(&opts.OriginSession, "origin-session", "", "explicit origin session ID override")
 	fs.Func("tag", "task tag in key=value form (repeatable)", func(value string) error {
 		key, tagValue, found := strings.Cut(value, "=")
 		if !found || key == "" {
@@ -240,6 +280,9 @@ func parseSubmitOptions(args []string, errOut io.Writer) (submitOptions, int, bo
 	})
 	if emptyFlag != "" {
 		return submitOptions{}, submitUsageError(errOut, "--%s must not be empty", emptyFlag), false
+	}
+	if (opts.OriginHarness != "") != (opts.OriginSession != "") {
+		return submitOptions{}, submitUsageError(errOut, "--origin-harness and --origin-session must be provided together"), false
 	}
 
 	if opts.Backend == "" {
@@ -525,7 +568,112 @@ func buildSubmitReceipt(opts submitOptions, submitted agentclient.JobSubmitResul
 		EffortRequested: opts.Effort,
 		Timeout:         timeout,
 		Queue:           submitted.Queue,
+		ParentJobID:     submitted.ParentJobID,
+		RootJobID:       submitted.RootJobID,
+		Origin:          submitted.Origin,
 	}
+}
+
+func (a *app) effectiveLineageEnv() submitLineageEnv {
+	if a != nil && a.lineageEnv != nil {
+		return *a.lineageEnv
+	}
+	return defaultSubmitLineageEnv()
+}
+
+func resolveSubmitLineage(opts submitOptions, env submitLineageEnv) (string, *protocol.JobOrigin) {
+	getenv := env.getenv
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+
+	parentJobID := opts.ParentJobID
+	if parentJobID == "" {
+		parentJobID = strings.TrimSpace(getenv("AGENTBUS_JOB_ID"))
+	}
+
+	if opts.OriginHarness != "" && opts.OriginSession != "" {
+		return parentJobID, &protocol.JobOrigin{
+			Harness:   opts.OriginHarness,
+			SessionID: opts.OriginSession,
+		}
+	}
+
+	if harness, sessionID := strings.TrimSpace(getenv("AGENTBUS_ORIGIN_HARNESS")), strings.TrimSpace(getenv("AGENTBUS_ORIGIN_SESSION_ID")); harness != "" && sessionID != "" {
+		return parentJobID, &protocol.JobOrigin{Harness: harness, SessionID: sessionID}
+	}
+	if sessionID := strings.TrimSpace(getenv("CLAUDE_CODE_SESSION_ID")); sessionID != "" {
+		return parentJobID, &protocol.JobOrigin{Harness: "claude-code", SessionID: sessionID}
+	}
+	if threadID := strings.TrimSpace(getenv("CODEX_THREAD_ID")); threadID != "" {
+		return parentJobID, &protocol.JobOrigin{Harness: "codex", SessionID: threadID}
+	}
+	if convID := strings.TrimSpace(getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")); convID != "" {
+		return parentJobID, &protocol.JobOrigin{Harness: "agy", SessionID: convID}
+	}
+	if convID := strings.TrimSpace(getenv("ANTIGRAVITY_CONVERSATION_ID")); convID != "" {
+		return parentJobID, &protocol.JobOrigin{Harness: "agy", SessionID: convID}
+	}
+	if origin := detectClaudeAncestorOrigin(env); origin != nil {
+		return parentJobID, origin
+	}
+	return parentJobID, nil
+}
+
+func detectClaudeAncestorOrigin(env submitLineageEnv) *protocol.JobOrigin {
+	if env.getenv == nil || env.getppid == nil || env.readFile == nil {
+		return nil
+	}
+	home := strings.TrimSpace(env.getenv("HOME"))
+	if home == "" {
+		return nil
+	}
+	pid := env.getppid()
+	for depth := 0; depth < submitMaxAncestorPIDDepth && pid > 1; depth++ {
+		path := filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid))
+		if id := readClaudeSessionID(env.readFile, path); id != "" {
+			return &protocol.JobOrigin{Harness: "claude-code", SessionID: id}
+		}
+		if depth+1 >= submitMaxAncestorPIDDepth || env.parentPID == nil {
+			break
+		}
+		nextPID, err := env.parentPID(pid)
+		if err != nil || nextPID <= 1 || nextPID == pid {
+			break
+		}
+		pid = nextPID
+	}
+	return nil
+}
+
+func readClaudeSessionID(readFile func(string) ([]byte, error), path string) string {
+	raw, err := readFile(path)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return ""
+	}
+	rawID, ok := doc["sessionId"]
+	if !ok {
+		return ""
+	}
+	var sessionID string
+	if err := json.Unmarshal(rawID, &sessionID); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(sessionID)
+}
+
+func lookupParentPID(pid int) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(out)))
 }
 
 func optionalSubmitString(value string) *string {

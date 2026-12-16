@@ -1097,7 +1097,11 @@ func withFailure(record agentclient.JobGetResult, class protocol.FailureClass, r
 
 func testApp(t *testing.T) *app {
 	t.Helper()
-	return &app{version: "test", stateRoot: filepath.Join(t.TempDir(), "state")}
+	return &app{
+		version:    "test",
+		stateRoot:  filepath.Join(t.TempDir(), "state"),
+		lineageEnv: &submitLineageEnv{},
+	}
 }
 
 func fakeConnector(client protocolClient) func(context.Context, agentclient.Options) (protocolClient, error) {
@@ -1403,6 +1407,195 @@ func TestWaitCommandUsageAndTransportErrors(t *testing.T) {
 		code, stdout, stderr := runTestCLI(t, a, []string{"--help"})
 		if code != 0 || stderr != "" || !strings.Contains(stdout, "agentbus wait") || !strings.Contains(stdout, "--version") {
 			t.Fatalf("root help = (%d, %q, %q)", code, stdout, stderr)
+		}
+	})
+}
+
+func TestStatusLineageFiltersAndHumanOutput(t *testing.T) {
+	t.Run("lineage list filters forward to JobList", func(t *testing.T) {
+		client := &fakeProtocolClient{list: agentclient.JobListResult{}}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+
+		code, _, stderr := runTestCLI(t, a, []string{
+			"status",
+			"--parent-job", "job_parent",
+			"--root-job", "job_root",
+			"--origin-session", "sess-42",
+		})
+		if code != 0 || stderr != "" {
+			t.Fatalf("status lineage filters=(%d,%q)", code, stderr)
+		}
+		if len(client.listParams) != 1 {
+			t.Fatalf("JobList calls=%d, want 1", len(client.listParams))
+		}
+		got := client.listParams[0]
+		if got.ParentJobID != "job_parent" || got.RootJobID != "job_root" || got.OriginSessionID != "sess-42" || got.Limit != cliStatusDefaultLimit {
+			t.Fatalf("JobList params=%+v", got)
+		}
+	})
+
+	t.Run("lineage filters rejected with positional job id", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"status", "job-1", "--parent-job", "job_p"},
+			{"status", "job-1", "--root-job", "job_r"},
+			{"status", "job-1", "--origin-session", "sess-1"},
+		} {
+			a := testApp(t)
+			a.clientConnect = func(context.Context, agentclient.Options) (protocolClient, error) {
+				t.Fatalf("args=%v attempted to connect to daemon", args)
+				return nil, nil
+			}
+			code, stdout, stderr := runTestCLI(t, a, args)
+			if code != 2 || stdout != "" || stderr == "" {
+				t.Fatalf("args=%v got=(%d,%q,%q), want exit 2", args, code, stdout, stderr)
+			}
+		}
+	})
+
+	t.Run("single-job human output prints lineage and provider session locators when present", func(t *testing.T) {
+		record := detailedRecord(protocol.PublicStateCompleted)
+		record.ParentJobID = "job_parent_1"
+		record.RootJobID = "job_root_1"
+		record.Origin = &protocol.JobOrigin{Harness: "claude-code", SessionID: "sess-99"}
+		record.ProviderSessionID = "prov-sess-77"
+		record.ProviderSessionDir = "/state/sessions/codex/job_root_1"
+
+		a := testApp(t)
+		a.clientConnect = fakeConnector(&fakeProtocolClient{records: map[string]agentclient.JobGetResult{"job-1": record}})
+		code, stdout, stderr := runTestCLI(t, a, []string{"status", "job-1"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("status=(%d,%q)", code, stderr)
+		}
+		for _, want := range []string{
+			"parentJobId=job_parent_1",
+			"rootJobId=job_root_1",
+			"origin=claude-code:sess-99",
+			"providerSessionId=prov-sess-77",
+			"providerSessionDir=/state/sessions/codex/job_root_1",
+		} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("single-job output missing %q:\n%s", want, stdout)
+			}
+		}
+
+		bare := detailedRecord(protocol.PublicStateCompleted)
+		a.clientConnect = fakeConnector(&fakeProtocolClient{records: map[string]agentclient.JobGetResult{"job-1": bare}})
+		code, stdout, stderr = runTestCLI(t, a, []string{"status", "job-1"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("bare status=(%d,%q)", code, stderr)
+		}
+		for _, absent := range []string{"parentJobId=", "rootJobId=", "origin=", "providerSessionId=", "providerSessionDir="} {
+			if strings.Contains(stdout, absent) {
+				t.Fatalf("bare single-job output unexpectedly contained %q:\n%s", absent, stdout)
+			}
+		}
+	})
+}
+
+func TestStatusTreeListAndSingleJob(t *testing.T) {
+	t0 := time.Date(2026, time.December, 16, 10, 0, 0, 0, time.UTC)
+	originA := &protocol.JobOrigin{Harness: "claude-code", SessionID: "sess-a"}
+	originB := &protocol.JobOrigin{Harness: "codex", SessionID: "thr-b"}
+	originC := &protocol.JobOrigin{Harness: "agy", SessionID: "conv-c"}
+
+	forest := []agentclient.JobSummaryWire{
+		// Deliberately unsorted input to verify CreatedAt asc then JobID asc sorting.
+		{JobID: "job_child_b", Backend: "codex", State: protocol.PublicStateFailed, ParentJobID: "job_root_1", RootJobID: "job_root_1", Origin: originB, CreatedAt: t0.Add(2 * time.Minute)},
+		{JobID: "job_grandchild", Backend: "codex", State: protocol.PublicStateRunning, ParentJobID: "job_child_a", RootJobID: "job_root_1", Origin: originA, CreatedAt: t0.Add(3 * time.Minute)},
+		{JobID: "job_orphan", Backend: "claude", State: protocol.PublicStateCompleted, ParentJobID: "job_missing_parent", RootJobID: "job_missing_parent", Origin: originC, CreatedAt: t0.Add(4 * time.Minute)},
+		{JobID: "job_child_a", Backend: "claude", State: protocol.PublicStateCompleted, ParentJobID: "job_root_1", RootJobID: "job_root_1", Origin: originA, CreatedAt: t0.Add(2 * time.Minute)},
+		{JobID: "job_root_1", Backend: "codex", State: protocol.PublicStateCompleted, RootJobID: "job_root_1", Origin: originA, CreatedAt: t0},
+	}
+
+	t.Run("list mode renders ASCII forest and omits default limit unless --limit is explicit", func(t *testing.T) {
+		client := &fakeProtocolClient{list: agentclient.JobListResult{Jobs: forest}}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+
+		code, stdout, stderr := runTestCLI(t, a, []string{"status", "--tree"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("status --tree=(%d,%q)", code, stderr)
+		}
+		if len(client.listParams) != 1 || client.listParams[0].Limit != 0 {
+			t.Fatalf("listParams=%+v, want Limit=0 (unbounded)", client.listParams)
+		}
+		want := strings.Join([]string{
+			"job_root_1 backend=codex state=completed origin=claude-code:sess-a",
+			"|-- job_child_a backend=claude state=completed",
+			"|   `-- job_grandchild backend=codex state=running",
+			"`-- job_child_b backend=codex state=failed origin=codex:thr-b",
+			"job_orphan backend=claude state=completed origin=agy:conv-c",
+		}, "\n") + "\n"
+		if stdout != want {
+			t.Fatalf("tree stdout:\n%s\nwant:\n%s", stdout, want)
+		}
+
+		// Explicit --limit is honored and --json emits JobListResult.
+		code, jsonOut, stderr := runTestCLI(t, a, []string{"status", "--tree", "--limit", "5", "--json"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("status --tree --limit 5 --json=(%d,%q)", code, stderr)
+		}
+		if len(client.listParams) != 2 || client.listParams[1].Limit != 5 {
+			t.Fatalf("explicit limit params=%+v, want Limit=5", client.listParams[1])
+		}
+		var decoded agentclient.JobListResult
+		decodeJSON(t, jsonOut, &decoded)
+		if len(decoded.Jobs) != len(forest) {
+			t.Fatalf("decoded tree json len=%d, want %d", len(decoded.Jobs), len(forest))
+		}
+	})
+
+	t.Run("positional job id --tree resolves rootJobId (with jobId fallback) and queries unbounded", func(t *testing.T) {
+		childRec := detailedRecord(protocol.PublicStateRunning)
+		childRec.JobID = "job_child_a"
+		childRec.ParentJobID = "job_root_1"
+		childRec.RootJobID = "job_root_1"
+
+		legacyRootRec := detailedRecord(protocol.PublicStateCompleted)
+		legacyRootRec.JobID = "job_legacy"
+		legacyRootRec.RootJobID = ""
+
+		treeJobs := []agentclient.JobSummaryWire{
+			{JobID: "job_root_1", Backend: "codex", State: protocol.PublicStateCompleted, RootJobID: "job_root_1", Origin: originA, CreatedAt: t0},
+			{JobID: "job_child_a", Backend: "claude", State: protocol.PublicStateRunning, ParentJobID: "job_root_1", RootJobID: "job_root_1", Origin: originA, CreatedAt: t0.Add(time.Minute)},
+		}
+
+		client := &fakeProtocolClient{
+			records: map[string]agentclient.JobGetResult{
+				"job_child_a": childRec,
+				"job_legacy":  legacyRootRec,
+			},
+			list: agentclient.JobListResult{Jobs: treeJobs},
+		}
+		a := testApp(t)
+		a.clientConnect = fakeConnector(client)
+
+		code, stdout, stderr := runTestCLI(t, a, []string{"status", "job_child_a", "--tree"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("status <id> --tree=(%d,%q)", code, stderr)
+		}
+		if len(client.listParams) != 1 || client.listParams[0].RootJobID != "job_root_1" || client.listParams[0].Limit != 0 {
+			t.Fatalf("single-job tree listParams=%+v, want RootJobID=job_root_1 Limit=0", client.listParams)
+		}
+		want := "job_root_1 backend=codex state=completed origin=claude-code:sess-a\n" +
+			"`-- job_child_a backend=claude state=running\n"
+		if stdout != want {
+			t.Fatalf("single-job tree stdout:\n%s\nwant:\n%s", stdout, want)
+		}
+
+		// Fallback to record.JobID when record.RootJobID is empty, plus --json output.
+		code, jsonOut, stderr := runTestCLI(t, a, []string{"status", "job_legacy", "--tree", "--json"})
+		if code != 0 || stderr != "" {
+			t.Fatalf("status legacy --tree --json=(%d,%q)", code, stderr)
+		}
+		if len(client.listParams) != 2 || client.listParams[1].RootJobID != "job_legacy" || client.listParams[1].Limit != 0 {
+			t.Fatalf("legacy fallback listParams=%+v, want RootJobID=job_legacy Limit=0", client.listParams[1])
+		}
+		var decoded agentclient.JobListResult
+		decodeJSON(t, jsonOut, &decoded)
+		if len(decoded.Jobs) != 2 {
+			t.Fatalf("single-job tree json len=%d, want 2", len(decoded.Jobs))
 		}
 	})
 }
