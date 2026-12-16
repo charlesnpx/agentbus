@@ -70,6 +70,7 @@ type app struct {
 
 type protocolClient interface {
 	BackendInspect(context.Context, agentclient.BackendInspectParams) (agentclient.BackendInspectResult, error)
+	JobSubmit(context.Context, agentclient.JobSubmitParams) (agentclient.JobSubmitResult, error)
 	JobGet(context.Context, agentclient.JobGetParams) (agentclient.JobGetResult, error)
 	JobList(context.Context, agentclient.JobListParams) (agentclient.JobListResult, error)
 	JobWait(context.Context, agentclient.JobWaitParams) (agentclient.JobWaitResult, error)

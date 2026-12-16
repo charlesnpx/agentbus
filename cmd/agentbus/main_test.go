@@ -1117,6 +1117,9 @@ func runTestCLI(t *testing.T, a *app, args []string) (int, string, string) {
 
 type fakeProtocolClient struct {
 	backends         agentclient.BackendInspectResult
+	submitResult     agentclient.JobSubmitResult
+	submitErr        error
+	submitParams     []agentclient.JobSubmitParams
 	records          map[string]agentclient.JobGetResult
 	jobGetFunc       func(context.Context, agentclient.JobGetParams) (agentclient.JobGetResult, error)
 	list             agentclient.JobListResult
@@ -1142,6 +1145,17 @@ func (c *fakeProtocolClient) BackendInspect(_ context.Context, _ agentclient.Bac
 		return agentclient.BackendInspectResult{}, c.err
 	}
 	return c.backends, nil
+}
+
+func (c *fakeProtocolClient) JobSubmit(_ context.Context, params agentclient.JobSubmitParams) (agentclient.JobSubmitResult, error) {
+	c.submitParams = append(c.submitParams, params)
+	if c.submitErr != nil {
+		return agentclient.JobSubmitResult{}, c.submitErr
+	}
+	if c.err != nil {
+		return agentclient.JobSubmitResult{}, c.err
+	}
+	return c.submitResult, nil
 }
 
 func (c *fakeProtocolClient) JobGet(ctx context.Context, params agentclient.JobGetParams) (agentclient.JobGetResult, error) {

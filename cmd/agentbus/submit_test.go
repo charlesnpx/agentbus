@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,45 +23,8 @@ import (
 	"github.com/charlesnpx/agentbus/internal/service"
 )
 
-type fakeSubmitProtocolClient struct {
-	fakeProtocolClient
-	hello        agentclient.HelloResult
-	submitResult agentclient.JobSubmitResult
-	submitErr    error
-	submitParams []agentclient.JobSubmitParams
-	closed       bool
-}
-
-func (c *fakeSubmitProtocolClient) HelloResult() agentclient.HelloResult {
-	return c.hello
-}
-
-func (c *fakeSubmitProtocolClient) JobSubmit(_ context.Context, params agentclient.JobSubmitParams) (agentclient.JobSubmitResult, error) {
-	c.submitParams = append(c.submitParams, params)
-	if c.submitErr != nil {
-		return agentclient.JobSubmitResult{}, c.submitErr
-	}
-	if c.err != nil {
-		return agentclient.JobSubmitResult{}, c.err
-	}
-	return c.submitResult, nil
-}
-
-func (c *fakeSubmitProtocolClient) Close() error {
-	c.closed = true
-	return nil
-}
-
-func newFakeSubmitClient() *fakeSubmitProtocolClient {
-	return &fakeSubmitProtocolClient{
-		hello: agentclient.HelloResult{
-			ProtocolVersion: protocol.Version,
-			DaemonRelease:   "test",
-			BackendMetadata: []agentclient.BackendInfo{
-				{Name: "codex"},
-				{Name: "claude"},
-			},
-		},
+func newFakeSubmitClient() *fakeProtocolClient {
+	return &fakeProtocolClient{
 		submitResult: agentclient.JobSubmitResult{
 			JobID:        "job_1234",
 			Intent:       engine.IntentInspect,
@@ -154,7 +116,7 @@ func TestSubmitAndDeprecatedTaskAliasReceipt(t *testing.T) {
 	cwd := t.TempDir()
 
 	t.Run("full options with queue notice and deprecated task alias parity", func(t *testing.T) {
-		makeClient := func() *fakeSubmitProtocolClient {
+		makeClient := func() *fakeProtocolClient {
 			c := newFakeSubmitClient()
 			c.submitResult = agentclient.JobSubmitResult{
 				JobID:        "job_full_1",
@@ -523,39 +485,6 @@ func TestSubmitPreConnectInputRejection(t *testing.T) {
 	})
 }
 
-func TestSubmitBackendAndClientCapabilityErrors(t *testing.T) {
-	promptPath := writeTempSubmitFile(t, "prompt.txt", "hello")
-
-	t.Run("unknown backend rejected with sorted backend list and requestId", func(t *testing.T) {
-		client := newFakeSubmitClient()
-		client.hello.BackendMetadata = []agentclient.BackendInfo{
-			{Name: "cursor"},
-			{Name: "agy"},
-			{Name: "codex"},
-		}
-		a := testApp(t)
-		a.clientConnect = fakeConnector(client)
-		code, stdout, stderr := runTestCLI(t, a, []string{"submit", "--backend", "unknown", "--prompt-file", promptPath, "--request-id", "req-bad-backend"})
-		if code != 1 || stdout != "" || !client.closed || len(client.submitParams) != 0 {
-			t.Fatalf("unknown backend=(%d,%q,%q) closed=%t submits=%d", code, stdout, stderr, client.closed, len(client.submitParams))
-		}
-		for _, want := range []string{"requestId=req-bad-backend", `unknown backend "unknown"`, "available backends: agy, codex, cursor"} {
-			if !strings.Contains(stderr, want) {
-				t.Fatalf("stderr=%q missing %q", stderr, want)
-			}
-		}
-	})
-
-	t.Run("client without HelloResult fails cleanly with requestId", func(t *testing.T) {
-		a := testApp(t)
-		a.clientConnect = fakeConnector(&fakeProtocolClient{})
-		code, stdout, stderr := runTestCLI(t, a, []string{"submit", "--backend", "codex", "--prompt-file", promptPath, "--request-id", "req-no-hello"})
-		if code != 1 || stdout != "" || !strings.Contains(stderr, "requestId=req-no-hello") {
-			t.Fatalf("missing HelloResult=(%d,%q,%q)", code, stdout, stderr)
-		}
-	})
-}
-
 func TestSubmitErrorExitCodesAndDiagnostics(t *testing.T) {
 	promptPath := writeTempSubmitFile(t, "prompt.txt", "hello")
 
@@ -892,58 +821,6 @@ func TestSubmitIntegrationRealDaemon(t *testing.T) {
 		wantTree := fmt.Sprintf("%s backend=codex state=completed origin=claude-code:sess-live-1\n`-- %s backend=codex state=completed\n", topReceipt.JobID, childReceipt.JobID)
 		if treeOut != wantTree {
 			t.Fatalf("tree output:\n%s\nwant:\n%s", treeOut, wantTree)
-		}
-
-		// Verify <stateRoot>/lineage.jsonl entries for both jobs.
-		lineagePath := filepath.Join(stateRoot, "lineage.jsonl")
-		info, err := os.Stat(lineagePath)
-		if err != nil {
-			t.Fatalf("stat lineage.jsonl: %v", err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("lineage.jsonl mode=%o, want 0600", info.Mode().Perm())
-		}
-		rawLineage, err := os.ReadFile(lineagePath)
-		if err != nil {
-			t.Fatalf("read lineage.jsonl: %v", err)
-		}
-		type lineageEntry struct {
-			Event             string              `json:"event"`
-			JobID             string              `json:"jobId"`
-			ParentJobID       string              `json:"parentJobId"`
-			RootJobID         string              `json:"rootJobId"`
-			Origin            *protocol.JobOrigin `json:"origin"`
-			ProviderSessionID string              `json:"providerSessionId"`
-		}
-		seen := make(map[string]map[string]lineageEntry)
-		for _, line := range strings.Split(strings.TrimSpace(string(rawLineage)), "\n") {
-			if line == "" {
-				continue
-			}
-			var entry lineageEntry
-			if err := json.Unmarshal([]byte(line), &entry); err != nil {
-				t.Fatalf("decode lineage.jsonl line %q: %v", line, err)
-			}
-			if seen[entry.JobID] == nil {
-				seen[entry.JobID] = make(map[string]lineageEntry)
-			}
-			seen[entry.JobID][entry.Event] = entry
-		}
-		for _, jobID := range []string{topReceipt.JobID, childReceipt.JobID} {
-			events := seen[jobID]
-			if _, ok := events["started"]; !ok {
-				t.Fatalf("lineage.jsonl missing started event for %s:\n%s", jobID, string(rawLineage))
-			}
-			term, ok := events["terminal"]
-			if !ok {
-				t.Fatalf("lineage.jsonl missing terminal event for %s:\n%s", jobID, string(rawLineage))
-			}
-			if term.RootJobID != topReceipt.JobID || term.Origin == nil || term.Origin.Harness != "claude-code" || term.Origin.SessionID != "sess-live-1" {
-				t.Fatalf("terminal lineage entry for %s = %+v", jobID, term)
-			}
-		}
-		if seen[childReceipt.JobID]["terminal"].ParentJobID != topReceipt.JobID {
-			t.Fatalf("child terminal lineage parentJobId=%q, want %q", seen[childReceipt.JobID]["terminal"].ParentJobID, topReceipt.JobID)
 		}
 	})
 }

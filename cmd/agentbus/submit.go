@@ -10,12 +10,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -50,14 +47,6 @@ func defaultSubmitLineageEnv() submitLineageEnv {
 		},
 		parentPID: lookupParentPID,
 	}
-}
-
-type submittingProtocolClient interface {
-	JobSubmit(context.Context, agentclient.JobSubmitParams) (agentclient.JobSubmitResult, error)
-}
-
-type helloResultClient interface {
-	HelloResult() agentclient.HelloResult
 }
 
 type submitOptions struct {
@@ -190,20 +179,7 @@ func (a *app) runSubmit(ctx context.Context, args []string, stdin io.Reader, out
 	}
 	defer client.Close()
 
-	helloClient, ok := client.(helloResultClient)
-	if !ok {
-		return submitCommandError(errOut, opts.RequestID, errors.New("connected client does not expose protocol.hello metadata"))
-	}
-	if err := validateSubmitBackend(helloClient.HelloResult(), opts.Backend); err != nil {
-		return submitCommandError(errOut, opts.RequestID, err)
-	}
-
-	submitter, ok := client.(submittingProtocolClient)
-	if !ok {
-		return submitCommandError(errOut, opts.RequestID, errors.New("connected client does not support job.submit"))
-	}
-
-	submitted, err := submitter.JobSubmit(ctx, params)
+	submitted, err := client.JobSubmit(ctx, params)
 	if err != nil {
 		return submitCommandError(errOut, opts.RequestID, err)
 	}
@@ -390,11 +366,9 @@ func deriveSubmitWorkspaceKey(absCWD string) string {
 	return submitWorkspaceKeyPrefix + engine.WorkspaceKey(canonical)
 }
 
-var submitTimeoutComponent = regexp.MustCompile(`([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)`)
-
 func parseSubmitTimeout(raw string) (time.Duration, error) {
 	value := strings.TrimSpace(raw)
-	if value == "0" {
+	if value == "0" || value == "0s" {
 		return 0, nil
 	}
 	if strings.HasPrefix(value, "-") {
@@ -409,36 +383,17 @@ func parseSubmitTimeout(raw string) (time.Duration, error) {
 	} else if errors.Is(err, strconv.ErrRange) {
 		return 0, fmt.Errorf("--timeout %s is missing a duration unit; use an explicit duration such as 40m or 2400s", value)
 	}
-	if _, err := time.ParseDuration(value); err != nil {
+	d, err := time.ParseDuration(value)
+	if err != nil {
 		return 0, fmt.Errorf("invalid --timeout %q: %w", raw, err)
 	}
-	// time.ParseDuration truncates sub-nanosecond fractions, so compute exact
-	// milliseconds with big.Rat to reject fractional millisecond inputs.
-	units := map[string]*big.Rat{
-		"ns": big.NewRat(1, 1000000),
-		"us": big.NewRat(1, 1000),
-		"µs": big.NewRat(1, 1000),
-		"μs": big.NewRat(1, 1000),
-		"ms": big.NewRat(1, 1),
-		"s":  big.NewRat(1000, 1),
-		"m":  big.NewRat(60000, 1),
-		"h":  big.NewRat(3600000, 1),
-	}
-	milliseconds := new(big.Rat)
-	for _, part := range submitTimeoutComponent.FindAllStringSubmatch(value, -1) {
-		amount, ok := new(big.Rat).SetString(part[1])
-		if !ok {
-			return 0, fmt.Errorf("invalid --timeout %q", raw)
-		}
-		milliseconds.Add(milliseconds, amount.Mul(amount, units[part[3]]))
-	}
-	if !milliseconds.IsInt() {
+	if d <= 0 || d%time.Millisecond != 0 {
 		return 0, errors.New("--timeout must be a whole number of milliseconds")
 	}
-	if milliseconds.Cmp(big.NewRat(protocol.MaxTimeout.Milliseconds(), 1)) > 0 {
+	if d > protocol.MaxTimeout {
 		return 0, fmt.Errorf("--timeout must be at most %s", protocol.MaxTimeout)
 	}
-	return time.Duration(milliseconds.Num().Int64()) * time.Millisecond, nil
+	return d, nil
 }
 
 func readSubmitPrompt(ctx context.Context, path string, stdin io.Reader) (string, error) {
@@ -528,23 +483,6 @@ func validateSubmitFrameSize(params agentclient.JobSubmitParams) error {
 		return fmt.Errorf("job.submit request frame (%d bytes) exceeds daemon limit (%d bytes)", len(frame)+1, submitMaxFrameBytes)
 	}
 	return nil
-}
-
-func validateSubmitBackend(hello agentclient.HelloResult, backend string) error {
-	available := make([]string, 0, len(hello.BackendMetadata))
-	for _, info := range hello.BackendMetadata {
-		available = append(available, info.Name)
-	}
-	sort.Strings(available)
-	for _, name := range available {
-		if name == backend {
-			return nil
-		}
-	}
-	if len(available) == 0 {
-		return fmt.Errorf("unknown backend %q; daemon advertised no backends", backend)
-	}
-	return fmt.Errorf("unknown backend %q; available backends: %s", backend, strings.Join(available, ", "))
 }
 
 func buildSubmitReceipt(opts submitOptions, submitted agentclient.JobSubmitResult) submitReceipt {
