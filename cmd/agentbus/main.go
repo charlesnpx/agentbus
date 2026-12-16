@@ -153,6 +153,10 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 		return a.runBackends(ctx, args[1:], out, errOut)
 	case "serve":
 		return a.runServe(ctx, args[1:], errOut)
+	case "submit":
+		return a.runSubmit(ctx, args[1:], stdin, out, errOut, false)
+	case "task":
+		return a.runSubmit(ctx, args[1:], stdin, out, errOut, true)
 	case "status":
 		return a.runStatus(ctx, args[1:], out, errOut)
 	case "wait":
@@ -176,7 +180,7 @@ func (a *app) run(ctx context.Context, args []string, stdin io.Reader, out, errO
 
 func knownCommand(command string) bool {
 	switch command {
-	case "version", "backends", "serve", "status", "wait", "transcript", "result", "cancel", "prune", "steer", "session":
+	case "version", "backends", "serve", "submit", "task", "status", "wait", "transcript", "result", "cancel", "prune", "steer", "session":
 		return true
 	default:
 		return false
@@ -202,6 +206,11 @@ func printCommandHelp(out io.Writer, command string) {
 		fmt.Fprintln(out, "Usage: agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]")
 		fmt.Fprintln(out, "Automatic pruning of expired diagnostics, transient Codex caches, and aged unretained or discarded Codex homes runs after readiness and every 24h; --prune-interval 0 disables it.")
 		fmt.Fprintln(out, "New job.submit requests are rejected with backend_unavailable when the state-root filesystem has less than 64 MiB free.")
+	case "submit":
+		printSubmitHelp(out)
+	case "task":
+		fmt.Fprintln(out, `Note: "agentbus task" is a deprecated alias for "agentbus submit".`)
+		printSubmitHelp(out)
 	case "status":
 		fmt.Fprintln(out, "Usage: agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]")
 	case "wait":
@@ -1880,6 +1889,7 @@ func printRootHelp(out io.Writer) {
   agentbus version | --version | -V [--json]
   agentbus backends [--json]
   agentbus serve [--foreground] [--max-jobs <n>] [--max-jobs-per-backend <n>] [--max-queued <n>] [--prune-interval 24h]
+  agentbus submit --backend <name> --prompt-file <path|-> [--cwd <abs-path>] [--workspace-key <key>] [--intent inspect|edit] [--no-steer] [--model <id>] [--effort <level>] [--timeout <duration>] [--schema-file <path>] [--request-id <id>] [--resume <job-id>] [--retain-session] [--tag <key=value>]... [--json]
   agentbus status [<job-id>] [--workspace-key <key>] [--tag <key=value>] [--state <state>] [--limit <n>] [--before <cursor> | --all] [--json]
   agentbus wait [<job-id>...] [--workspace-key <key>] [--tag <key=value>]... [--cursor <token>] [--ignore-finished] [--timeout 3m] [--quiet-after 3m] [--queued-after 5m] [--first-check-after 0s] [--json]
   agentbus transcript <job-id> [--follow] [--kind <kind>]... [--last <n>] [--since <rfc3339>] [--since-ordinal <n>] [--limit <n>] [--json]
@@ -1906,10 +1916,10 @@ Status and transcript reads exit zero when successful. Result and cancel exit co
 Steering exit codes: rejected=17, delivery-unknown=18.
 Session discard permanently revokes resume for the whole Codex conversation.
 Set AGENTBUS_NO_AUTOSTART=1 to prevent clients from starting a daemon.
-Submit tasks through Delegate or the typed client. Inspect and edit share one
-host execution policy; inspect is an instruction, not a permissions boundary.
-Inspect can use ordinary build/test artifacts, caches, temporary files, and
-local services.
+Submit tasks with agentbus submit (deprecated alias: agentbus task) or the
+typed client. Inspect and edit share one host execution policy; inspect is an
+instruction, not a permissions boundary. Inspect can use ordinary build/test
+artifacts, caches, temporary files, and local services.
 `)
 }
 
