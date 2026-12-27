@@ -26,13 +26,12 @@ const (
 	// ProtocolVersion is the only protocol version served by this daemon.
 	ProtocolVersion = protocol.Version
 
-	defaultIdleTimeout       = 30 * time.Minute
-	defaultShutdown          = 30 * time.Second
-	defaultMaxJobs           = 48
-	defaultMaxJobsPerBackend = 48
-	defaultMaxQueued         = 64
-	oversizedWriteTimeout    = time.Second
-	defaultWaitPollInterval  = 5 * time.Second
+	defaultIdleTimeout      = 30 * time.Minute
+	defaultShutdown         = 30 * time.Second
+	defaultMaxJobs          = 48
+	defaultMaxQueued        = 64
+	oversizedWriteTimeout   = time.Second
+	defaultWaitPollInterval = 5 * time.Second
 )
 
 var (
@@ -245,7 +244,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.MaxJobs = defaultMaxJobs
 	}
 	if cfg.MaxJobsPerBackend == 0 {
-		cfg.MaxJobsPerBackend = defaultMaxJobsPerBackend
+		cfg.MaxJobsPerBackend = cfg.MaxJobs
 	}
 	if cfg.MaxQueued == 0 {
 		cfg.MaxQueued = defaultMaxQueued

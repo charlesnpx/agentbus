@@ -301,7 +301,7 @@ func (a *app) runServe(ctx context.Context, args []string, errOut io.Writer) int
 	fs := newCommandFlagSet("serve", errOut)
 	foreground := fs.Bool("foreground", false, "run daemon in foreground")
 	maxJobs := fs.Int("max-jobs", 48, "maximum concurrent jobs across all backends (positive integer)")
-	maxJobsPerBackend := fs.Int("max-jobs-per-backend", 48, "maximum concurrent jobs per backend (positive integer)")
+	maxJobsPerBackend := fs.Int("max-jobs-per-backend", 0, "maximum concurrent jobs per backend (positive integer; defaults to --max-jobs)")
 	maxQueued := fs.Int("max-queued", 64, "maximum waiting jobs before submissions are rejected (positive integer)")
 	pruneInterval := fs.Duration("prune-interval", 24*time.Hour, "automatic prune interval for expired diagnostics and Codex session cleanup (default 24h; 0 disables automatic pruning)")
 	if code, ok := parseFlags(fs, args); !ok {
@@ -309,6 +309,13 @@ func (a *app) runServe(ctx context.Context, args []string, errOut io.Writer) int
 	}
 	if fs.NArg() != 0 {
 		return usageError(errOut, "serve does not accept positional arguments")
+	}
+	perBackendSet := false
+	fs.Visit(func(current *flag.Flag) {
+		perBackendSet = perBackendSet || current.Name == "max-jobs-per-backend"
+	})
+	if !perBackendSet {
+		*maxJobsPerBackend = *maxJobs
 	}
 	if *maxJobs <= 0 || *maxJobsPerBackend <= 0 || *maxQueued <= 0 {
 		return usageError(errOut, "--max-jobs, --max-jobs-per-backend, and --max-queued must be positive integers")
