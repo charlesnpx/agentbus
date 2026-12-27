@@ -300,8 +300,8 @@ func (a *app) runVersion(args []string, out, errOut io.Writer) int {
 func (a *app) runServe(ctx context.Context, args []string, errOut io.Writer) int {
 	fs := newCommandFlagSet("serve", errOut)
 	foreground := fs.Bool("foreground", false, "run daemon in foreground")
-	maxJobs := fs.Int("max-jobs", 12, "maximum concurrent jobs across all backends (positive integer)")
-	maxJobsPerBackend := fs.Int("max-jobs-per-backend", 12, "maximum concurrent jobs per backend (positive integer)")
+	maxJobs := fs.Int("max-jobs", 48, "maximum concurrent jobs across all backends (positive integer)")
+	maxJobsPerBackend := fs.Int("max-jobs-per-backend", 48, "maximum concurrent jobs per backend (positive integer)")
 	maxQueued := fs.Int("max-queued", 64, "maximum waiting jobs before submissions are rejected (positive integer)")
 	pruneInterval := fs.Duration("prune-interval", 24*time.Hour, "automatic prune interval for expired diagnostics and Codex session cleanup (default 24h; 0 disables automatic pruning)")
 	if code, ok := parseFlags(fs, args); !ok {

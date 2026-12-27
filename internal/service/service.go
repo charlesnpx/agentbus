@@ -28,8 +28,8 @@ const (
 
 	defaultIdleTimeout       = 30 * time.Minute
 	defaultShutdown          = 30 * time.Second
-	defaultMaxJobs           = 12
-	defaultMaxJobsPerBackend = 12
+	defaultMaxJobs           = 48
+	defaultMaxJobsPerBackend = 48
 	defaultMaxQueued         = 64
 	oversizedWriteTimeout    = time.Second
 	defaultWaitPollInterval  = 5 * time.Second
