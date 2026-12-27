@@ -1021,6 +1021,21 @@ func TestServeConcurrencyFlagsReachBackgroundDaemon(t *testing.T) {
 	}
 }
 
+func TestServePerBackendLimitFollowsMaxJobs(t *testing.T) {
+	a := testApp(t)
+	a.daemonLauncher = func(_ context.Context, opts daemonlaunch.Options) (daemonlaunch.Result, error) {
+		want := []string{"serve", "--foreground", "--max-jobs", "100", "--max-jobs-per-backend", "100"}
+		if got := opts.Args[:len(want)]; !slices.Equal(got, want) {
+			t.Fatalf("launch args = %v, want prefix %v", opts.Args, want)
+		}
+		return daemonlaunch.Result{PID: 4242, CanonicalStateRoot: a.stateRoot}, nil
+	}
+	code, stdout, stderr := runTestCLI(t, a, []string{"serve", "--max-jobs", "100"})
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("serve = (%d, %q, %q), want successful background start", code, stdout, stderr)
+	}
+}
+
 func TestServeForwardsZeroPruneInterval(t *testing.T) {
 	a := testApp(t)
 	a.daemonLauncher = func(_ context.Context, opts daemonlaunch.Options) (daemonlaunch.Result, error) {

@@ -154,8 +154,8 @@ error (including missing or ineligible `--resume` targets, which return
 `invalid_task_spec`), `2` invalid CLI usage, `11` daemon startup failure, `19`
 `queue_full`.
 
-The daemon runs at most 12 jobs at once and 12 per backend by default, and keeps
-up to 64 additional jobs waiting. These are starting values, not measured
+The daemon runs at most 48 jobs at once by default. The per-backend limit
+defaults to the total limit. The daemon keeps up to 64 additional jobs waiting. These are starting values, not measured
 optima. Set positive integer limits with `agentbus serve`; zero is rejected.
 The values apply when a daemon starts and do not change an already serving daemon.
 When the waiting queue is full, a new job.submit is rejected with
