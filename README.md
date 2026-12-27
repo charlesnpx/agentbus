@@ -13,7 +13,7 @@ now live directly in Agentbus (starting in 0.21.0).
 `convo-relay` embeds `github.com/charlesnpx/agentbus/engine` and its adapters;
 changes to those packages or their APIs can break its build.
 
-Version 0.21.0 serves protocol version 4 and uses store format 2. The published
+Version 0.21.1 serves protocol version 4 and uses store format 2. The published
 contract is [docs/protocol.md](docs/protocol.md). See
 [docs/deployment-0.18.md](docs/deployment-0.18.md) for fresh deployment and
 [docs/operations.md](docs/operations.md) for ongoing operation.

@@ -1,6 +1,6 @@
 # Agentbus operations
 
-This runbook covers Agentbus 0.21.0 (protocol 4 and store format 2, introduced
+This runbook covers Agentbus 0.21.1 (protocol 4 and store format 2, introduced
 in 0.18.0) on macOS and Linux. Stop the previous daemon and select a fresh
 state root before upgrading;
 there is no migration or import of old jobs, bindings, results, or sessions.
